@@ -1,0 +1,511 @@
+/* app.js — App de los dependientes: entrar, vender, ver stock y entradas, resumen del turno.
+   No tiene costos, ni lotes, ni nada del administrador: solo catálogo, precios y envíos. */
+
+const MENU = [['vender', 'Vender'], ['stock', 'Stock'], ['entradas', 'Entradas'], ['turno', 'Turno'], ['mas', 'Más']];
+const MAX_FALLOS = 5;
+const ITER_MIN = 1000;
+
+const $ = (sel, raiz = document) => raiz.querySelector(sel);
+const $$ = (sel, raiz = document) => [...raiz.querySelectorAll(sel)];
+const esc = t => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = t => String(t == null ? '' : t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+const din = c => (c / 100).toFixed(2);
+const fmtPrecio = c => (c == null ? '' : c % 100 === 0 ? String(c / 100) : din(c));
+const aCentavos = t => /^\d+([.,]\d{1,2})?$/.test(String(t).trim()) ? Math.round(parseFloat(String(t).trim().replace(',', '.')) * 100) : null;
+const fechaHora = t => new Date(t).toLocaleString('es');
+const hora = t => new Date(t).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' });
+
+const estado = {
+  establecimiento: 'Cafetería', version: 0, catalogoFecha: 0,
+  productos: [], dependientes: [], envios: [], ventas: [],
+  sesion: null,           // { dependienteId, nombre, turnoId }
+  turno: null,
+  carrito: [],
+  pestana: 'vender', busqueda: '', categoria: 'Todas', limite: 60
+};
+
+function nombreTipo(tipo, plural) {
+  const t = String(tipo || '').toLowerCase();
+  if (!plural) return t;
+  if (/[aeiouáéíóú]$/.test(t)) return t + 's';
+  if (t.endsWith('z')) return t.slice(0, -1) + 'ces';
+  return t + 'es';
+}
+
+let _temporizador;
+function aviso(texto, error = false) {
+  const a = $('#aviso');
+  a.textContent = texto;
+  a.className = 'visible' + (error ? ' error' : '');
+  clearTimeout(_temporizador);
+  _temporizador = setTimeout(() => { a.className = ''; }, error ? 4500 : 2200);
+}
+
+function abrirPanel(html) {
+  const p = $('#panel');
+  p.innerHTML = `<div class="hoja">${html}</div>`;
+  p.classList.add('abierto');
+  p.scrollTop = 0;
+  document.body.style.overflow = 'hidden';
+}
+function cerrarPanel() {
+  const p = $('#panel');
+  p.classList.remove('abierto');
+  p.innerHTML = '';
+  document.body.style.overflow = '';
+}
+
+/* ---------- selector propio (sin listas desplegables del navegador) ---------- */
+
+const _sel = {};
+function selector(id, cfg) {
+  _sel[id] = cfg;
+  const v = cfg.valor || '';
+  const txt = cfg.etiquetas && v ? (cfg.etiquetas[v] || v) : v;
+  return `<button type="button" class="sel${v ? '' : ' vacio-sel'}" id="${id}" data-valor="${esc(v)}"><span class="sel-txt">${esc(txt || cfg.vacio || 'Elegir…')}</span><span class="sel-flecha">▾</span></button>`;
+}
+const valorSel = id => ($('#' + id) || { dataset: {} }).dataset.valor || '';
+function ponerSel(id, valor) {
+  const b = $('#' + id);
+  if (!b) return;
+  const cfg = _sel[id] || {};
+  b.dataset.valor = valor || '';
+  b.classList.toggle('vacio-sel', !valor);
+  $('.sel-txt', b).textContent = valor ? ((cfg.etiquetas && cfg.etiquetas[valor]) || valor) : (cfg.vacio || 'Elegir…');
+}
+function cerrarSelector() { const s = $('#selector'); s.hidden = true; s.innerHTML = ''; }
+function enlazarSelectores(raiz = document) { $$('.sel', raiz).forEach(b => { b.onclick = () => abrirSelector(b.id); }); }
+function abrirSelector(id) {
+  const cfg = _sel[id];
+  const boton = $('#' + id);
+  if (!cfg || !boton) return;
+  const actual = boton.dataset.valor;
+  const opciones = typeof cfg.opciones === 'function' ? cfg.opciones() : cfg.opciones;
+  const s = $('#selector');
+  s.innerHTML = `<div class="sel-hoja" role="dialog"><h3>${esc(cfg.titulo || 'Elegir')}</h3>
+    ${cfg.buscar ? '<input id="sel-q" type="search" placeholder="Buscar…" autocomplete="off">' : ''}
+    <div class="sel-lista" id="sel-lista"></div>
+    <button type="button" class="sec grande" id="sel-cerrar">Cancelar</button></div>`;
+  s.hidden = false;
+  const elegir = v => { cerrarSelector(); ponerSel(id, v); boton.dispatchEvent(new Event('change', { bubbles: true })); };
+  const pintar = () => {
+    const q = $('#sel-q') ? norm($('#sel-q').value) : '';
+    const filas = opciones.filter(o => norm((cfg.etiquetas && cfg.etiquetas[o]) || o).includes(q));
+    $('#sel-lista').innerHTML = filas.map(o => `<button type="button"${o === actual ? ' class="on"' : ''} data-v="${esc(o)}">${esc((cfg.etiquetas && cfg.etiquetas[o]) || o)}</button>`).join('') || '<p class="vacio">Nada con ese texto.</p>';
+    $$('#sel-lista button').forEach(b => { b.onclick = () => elegir(b.dataset.v); });
+  };
+  pintar();
+  if ($('#sel-q')) $('#sel-q').oninput = pintar;
+  $('#sel-cerrar').onclick = cerrarSelector;
+  s.onclick = ev => { if (ev.target === s) cerrarSelector(); };
+}
+
+/* ---------- códigos de los dependientes ---------- */
+
+const aB64 = u8 => btoa(String.fromCharCode(...u8));
+const deB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function huella(codigo, salt, iter) {
+  const llave = await crypto.subtle.importKey('raw', new TextEncoder().encode(codigo), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: deB64(salt), iterations: iter }, llave, 256);
+  return aB64(new Uint8Array(bits));
+}
+function iguales(a, b) {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+async function codigoCorrecto(dep, codigo) {
+  if (!/^\d{6}$/.test(codigo) || dep.iter < ITER_MIN) return false;
+  return iguales(await huella(codigo, dep.salt, dep.iter), dep.hash);
+}
+
+/* ---------- datos y stock ---------- */
+
+async function recargar() {
+  const [productos, dependientes, envios, ventas, establecimiento, version, catalogoFecha, turno] = await Promise.all([
+    DB.listar('productos'), DB.listar('dependientes'), DB.listar('envios'), DB.listar('ventas'),
+    DB.leerConfig('establecimiento', 'Cafetería'), DB.leerConfig('versionCatalogo', 0), DB.leerConfig('catalogoFecha', 0),
+    DB.turnoAbierto()
+  ]);
+  Object.assign(estado, { productos, dependientes, envios, ventas, establecimiento, version, catalogoFecha, turno });
+  pintar();
+}
+
+/* unidades en cafetería por producto = enviado − vendido */
+function mapaStock() {
+  const m = {};
+  for (const e of estado.envios) m[e.productoId] = (m[e.productoId] || 0) + e.unidades;
+  for (const v of estado.ventas) for (const l of v.lineas) m[l.productoId] = (m[l.productoId] || 0) - l.unidades;
+  return m;
+}
+
+/* “2 cajas, 3 cajetillas y 7 cigarrillos”: reparte las unidades en los formatos del producto, de mayor a menor */
+function textoStock(p, unidades) {
+  if (unidades <= 0) return unidades === 0 ? 'sin stock' : `${unidades} u (faltan)`;
+  let resto = unidades;
+  const partes = [];
+  const fs = [...p.formatos].sort((a, b) => b.unidades - a.unidades);
+  for (const f of fs) {
+    const n = Math.floor(resto / f.unidades);
+    if (n > 0) { partes.push(`${n} ${nombreTipo(f.nombre, n !== 1)}`); resto -= n * f.unidades; }
+  }
+  if (resto > 0) partes.push(`${resto} u`);
+  return partes.length > 1 ? partes.slice(0, -1).join(', ') + ' y ' + partes[partes.length - 1] : partes[0];
+}
+
+const vendibles = p => p.formatos.filter(f => f.precio != null).sort((a, b) => b.unidades - a.unidades);
+
+/* ---------- pantallas ---------- */
+
+function pintarMenu() {
+  $('#menu').innerHTML = MENU.map(([id, t]) => `<button data-p="${id}" class="${estado.pestana === id ? 'activa' : ''}">${t}</button>`).join('');
+  $$('#menu button').forEach(b => { b.onclick = () => { estado.pestana = b.dataset.p; cerrarPanel(); pintar(); window.scrollTo(0, 0); }; });
+}
+
+function pintarTitulo() {
+  $('#titulo').textContent = '☕ ' + estado.establecimiento + (estado.sesion ? ' · ' + estado.sesion.nombre : '');
+  document.title = estado.establecimiento;
+  $('#btn-salir').hidden = !estado.sesion;
+}
+
+function pintarBarraCarrito() {
+  const n = estado.carrito.reduce((s, l) => s + l.cantidad, 0);
+  const b = $('#barra-carrito');
+  b.hidden = !(estado.sesion && n && estado.pestana === 'vender');
+  if (!b.hidden) $('#btn-carrito').textContent = `🛒 ${n} · Total ${fmtPrecio(totalCarrito())}  ▲`;
+}
+
+const totalCarrito = () => estado.carrito.reduce((s, l) => s + l.cantidad * l.precio, 0);
+
+function pintar() {
+  pintarTitulo();
+  if (!estado.sesion) { $('#menu').innerHTML = ''; $('#barra-carrito').hidden = true; return; }
+  pintarMenu();
+  const v = { vender: vistaVender, stock: vistaStock, entradas: vistaEntradas, turno: vistaTurno, mas: vistaMas }[estado.pestana];
+  v();
+  pintarBarraCarrito();
+}
+
+/* ----- vender ----- */
+
+function agregarAlCarrito(p, f) {
+  const l = estado.carrito.find(x => x.productoId === p.id && x.formato === f.nombre);
+  if (l) l.cantidad++;
+  else estado.carrito.push({ productoId: p.id, nombre: p.nombre, formato: f.nombre, unidadesPor: f.unidades, precio: f.precio, cantidad: 1 });
+  pintarBarraCarrito();
+  aviso(`+1 ${nombreTipo(f.nombre)} de ${p.nombre}`);
+}
+
+function vistaVender() {
+  const st = mapaStock();
+  const cats = ['Todas', ...new Set(estado.productos.filter(p => vendibles(p).length).map(p => p.categoria))];
+  $('#vista').innerHTML = `
+    <input id="v-q" type="search" placeholder="Buscar producto…" autocomplete="off" value="${esc(estado.busqueda)}">
+    <div class="chips">${cats.map(c => `<button class="chip${c === estado.categoria ? ' activo' : ''}" data-c="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+    <div id="v-lista"></div>
+    <div style="height:70px"></div>`;
+  const lista = () => {
+    const q = norm(estado.busqueda);
+    const ps = estado.productos
+      .filter(p => vendibles(p).length && (estado.categoria === 'Todas' || p.categoria === estado.categoria) && (!q || norm(p.nombre).includes(q)))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+    const ver = ps.slice(0, estado.limite);
+    $('#v-lista').innerHTML = ver.map(p => {
+      const u = st[p.id] || 0;
+      return `<div class="fila-prod${u <= 0 ? ' sin' : ''}">
+        <b>${esc(p.nombre)}</b>
+        <div class="stock${u <= 0 ? ' cero' : ''}">${esc(textoStock(p, u))}</div>
+        <div class="botones-precio">${vendibles(p).map(f => `<button data-p="${esc(p.id)}" data-f="${esc(f.nombre)}">${esc(f.nombre)}<small>${fmtPrecio(f.precio)}</small></button>`).join('')}</div>
+      </div>`;
+    }).join('') || '<p class="vacio">Ningún producto con ese nombre.</p>'
+      + '';
+    if (ps.length > ver.length) $('#v-lista').insertAdjacentHTML('beforeend', `<button class="sec grande" id="v-mas">Mostrar más (${ps.length - ver.length})</button>`);
+    $$('#v-lista .botones-precio button').forEach(b => {
+      b.onclick = () => {
+        const p = estado.productos.find(x => x.id === b.dataset.p);
+        agregarAlCarrito(p, p.formatos.find(f => f.nombre === b.dataset.f));
+      };
+    });
+    const mas = $('#v-mas');
+    if (mas) mas.onclick = () => { estado.limite += 60; lista(); };
+  };
+  $('#v-q').oninput = e => { estado.busqueda = e.target.value; estado.limite = 60; lista(); };
+  $$('.chip').forEach(b => { b.onclick = () => { estado.categoria = b.dataset.c; estado.limite = 60; vistaVender(); }; });
+  lista();
+}
+
+function abrirCarrito() {
+  if (!estado.carrito.length) return cerrarPanel();
+  const total = totalCarrito();
+  let metodo = '';
+  abrirPanel(`
+    <h2>Carrito</h2>
+    <div id="c-lineas">${estado.carrito.map((l, i) => `
+      <div class="linea-carrito">
+        <div><b>${esc(l.nombre)}</b><br><small>${esc(l.formato)} · ${fmtPrecio(l.precio)} c/u · <b>${fmtPrecio(l.cantidad * l.precio)}</b></small></div>
+        <div class="cant"><button class="sec" data-i="${i}" data-d="-1">−</button><b>${l.cantidad}</b><button class="sec" data-i="${i}" data-d="1">+</button></div>
+      </div>`).join('')}</div>
+    <div class="total-grande">Total ${fmtPrecio(total)}</div>
+    <div class="metodos">
+      <button id="c-efe" type="button">💵 Efectivo</button>
+      <button id="c-tra" type="button">📲 Transferencia</button>
+    </div>
+    <div id="c-vuelto"></div>
+    <button class="primario grande" id="c-ok">Registrar venta</button>
+    <button class="sec grande" id="c-cerrar" style="margin-top:10px">Seguir vendiendo</button>`);
+  $('#c-cerrar').onclick = () => { cerrarPanel(); pintarBarraCarrito(); };
+  $$('.linea-carrito button').forEach(b => {
+    b.onclick = () => {
+      const l = estado.carrito[Number(b.dataset.i)];
+      l.cantidad += Number(b.dataset.d);
+      if (l.cantidad < 1) estado.carrito.splice(Number(b.dataset.i), 1);
+      abrirCarrito(); pintarBarraCarrito();
+    };
+  });
+  const marcar = m => {
+    metodo = m;
+    $('#c-efe').classList.toggle('on', m === 'efectivo');
+    $('#c-tra').classList.toggle('on', m === 'transferencia');
+    if (m === 'efectivo') {
+      $('#c-vuelto').innerHTML = `<button class="sec" id="c-calc" type="button">Calcular vuelto</button><div id="c-vcaja"></div>`;
+      $('#c-calc').onclick = () => {
+        $('#c-calc').hidden = true;
+        $('#c-vcaja').innerHTML = `<label>El cliente paga con<input id="c-rec" inputmode="decimal" placeholder="Ej: ${Math.ceil(total / 100 / 100) * 100}" autocomplete="off"></label><div class="vuelto" id="c-vuel"></div>`;
+        $('#c-rec').oninput = () => {
+          const r = aCentavos($('#c-rec').value);
+          $('#c-vuel').textContent = r == null ? '' : r < total ? `Faltan ${fmtPrecio(total - r)}` : `Vuelto: ${fmtPrecio(r - total)}`;
+        };
+        $('#c-rec').focus();
+      };
+    } else $('#c-vuelto').innerHTML = '';
+  };
+  $('#c-efe').onclick = () => marcar('efectivo');
+  $('#c-tra').onclick = () => marcar('transferencia');
+  $('#c-ok').onclick = async () => {
+    if (!metodo) return aviso('Elige cómo pagó el cliente.', true);
+    // ¿alguna línea deja el stock en negativo?
+    const st = mapaStock();
+    const pedido = {};
+    estado.carrito.forEach(l => { pedido[l.productoId] = (pedido[l.productoId] || 0) + l.cantidad * l.unidadesPor; });
+    const faltan = Object.keys(pedido).filter(id => pedido[id] > (st[id] || 0));
+    if (faltan.length) {
+      const nombres = faltan.map(id => estado.productos.find(p => p.id === id).nombre).join(', ');
+      if (!confirm(`Según el sistema no hay suficiente stock de: ${nombres}.\n\n¿Vender igual? Quedará anotado para el administrador.`)) return;
+    }
+    const lineas = estado.carrito.map(l => ({ ...l, sinStock: faltan.includes(l.productoId) }));
+    let recibido = null;
+    if (metodo === 'efectivo' && $('#c-rec')) recibido = aCentavos($('#c-rec').value);
+    const boton = $('#c-ok');
+    boton.disabled = true;
+    try {
+      const v = await DB.registrarVenta({ turnoId: estado.turno.id, dependienteId: estado.sesion.dependienteId, dependiente: estado.sesion.nombre, lineas, metodo, recibido });
+      estado.carrito = [];
+      estado.busqueda = '';
+      cerrarPanel();
+      aviso(`Venta registrada: ${fmtPrecio(v.total)} (${metodo})${v.vuelto ? ' · vuelto ' + fmtPrecio(v.vuelto) : ''}`);
+      await recargar();
+    } catch (e) {
+      boton.disabled = false;
+      aviso(e.message || 'No se pudo registrar la venta.', true);
+    }
+  };
+}
+
+/* ----- stock ----- */
+
+function vistaStock() {
+  const st = mapaStock();
+  $('#vista').innerHTML = `<h2>Stock en cafetería</h2>
+    <input id="s-q" type="search" placeholder="Buscar producto…" autocomplete="off" value="${esc(estado.busqueda)}">
+    <div id="s-lista"></div>`;
+  const lista = () => {
+    const q = norm(estado.busqueda);
+    const ps = estado.productos.filter(p => !q || norm(p.nombre).includes(q)).sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+    $('#s-lista').innerHTML = ps.map(p => {
+      const u = st[p.id] || 0;
+      return `<div class="tarjeta"><b>${esc(p.nombre)}</b><div class="stock${u <= 0 ? ' cero' : ''}">${esc(textoStock(p, u))} <small>(${u} u)</small></div></div>`;
+    }).join('') || '<p class="vacio">Nada que mostrar.</p>';
+  };
+  $('#s-q').oninput = e => { estado.busqueda = e.target.value; lista(); };
+  lista();
+}
+
+/* ----- entradas: lo que mandó el administrador, tal como lo envió ----- */
+
+function vistaEntradas() {
+  const por = id => estado.productos.find(p => p.id === id);
+  const es = [...estado.envios].sort((a, b) => b.fecha - a.fecha);
+  $('#vista').innerHTML = `<h2>Entradas a cafetería</h2>
+    <p class="nota">Lo que te envió el administrador, tal como lo envió.</p>
+    ${es.length ? `<ul class="lista-simple">${es.slice(0, 150).map(e => {
+      const p = por(e.productoId);
+      return `<li><b>${e.cantidad} ${esc(nombreTipo(e.formato, e.cantidad !== 1))}</b> de ${esc(p ? p.nombre : '(producto retirado)')}<small>${e.unidadesPor > 1 ? `${e.unidadesPor} u cada ${esc(nombreTipo(e.formato))} · ` : ''}${e.unidades} u · ${esc(fechaHora(e.fecha))}</small></li>`;
+    }).join('')}</ul>` : '<p class="vacio">Todavía no ha llegado nada.</p>'}`;
+}
+
+/* ----- turno ----- */
+
+function resumenVentas(vs) {
+  const r = { efectivo: 0, transferencia: 0, total: 0, n: vs.length };
+  vs.forEach(v => { r[v.metodo] += v.total; r.total += v.total; });
+  return r;
+}
+
+function vistaTurno() {
+  const t = estado.turno;
+  if (!t) { $('#vista').innerHTML = '<h2>Turno</h2><p class="vacio">No hay turno abierto.</p>'; return; }
+  const vs = estado.ventas.filter(v => v.turnoId === t.id).sort((a, b) => b.fecha - a.fecha);
+  const r = resumenVentas(vs);
+  $('#vista').innerHTML = `<h2>Turno</h2>
+    <div class="tarjeta">
+      <p>Abierto por <b>${esc(t.dependiente)}</b> a las ${esc(hora(t.inicio))}</p>
+      <div class="resumen-caja">
+        <span>Ventas</span><b>${r.n}</b>
+        <span>Efectivo</span><b>${fmtPrecio(r.efectivo)}</b>
+        <span>Transferencia</span><b>${fmtPrecio(r.transferencia)}</b>
+        <span><b>Total</b></span><b>${fmtPrecio(r.total)}</b>
+      </div>
+    </div>
+    <h3>Ventas del turno</h3>
+    ${vs.length ? `<ul class="lista-simple">${vs.slice(0, 100).map(v => `<li><b>${fmtPrecio(v.total)}</b> · ${esc(v.metodo)} · ${esc(hora(v.fecha))}<small>${v.lineas.map(l => `${l.cantidad} ${esc(nombreTipo(l.formato, l.cantidad !== 1))} ${esc(l.nombre)}`).join(', ')}</small></li>`).join('')}</ul>` : '<p class="vacio">Todavía no hay ventas.</p>'}`;
+}
+
+/* ----- más ----- */
+
+function vistaMas() {
+  $('#vista').innerHTML = `<h2>Más</h2>
+    <div class="tarjeta"><b>Catálogo</b><div class="stock">Versión ${estado.version} · ${estado.productos.length} productos · generado ${esc(estado.catalogoFecha ? fechaHora(estado.catalogoFecha) : '—')}</div></div>
+    ${bloqueImportar('Actualizar catálogo')}
+    <button class="sec grande" id="m-salir" style="margin-top:14px">Salir</button>`;
+  enlazarImportar();
+  $('#m-salir').onclick = salir;
+}
+
+/* ---------- importar el catálogo ---------- */
+
+function bloqueImportar(titulo) {
+  return `<h3>${esc(titulo)}</h3>
+    <p class="nota">Elige el archivo que te pasó el administrador (por Bluetooth o WhatsApp). Si el archivo no se deja elegir, pega aquí su contenido.</p>
+    <label>Archivo<input id="i-arch" type="file" accept=".json,application/json,text/plain"></label>
+    <label>…o pega el contenido<textarea id="i-texto" rows="3" placeholder='{"app":"cafeteria-catalogo", …}'></textarea></label>
+    <button class="primario grande" id="i-ok">Importar</button>`;
+}
+
+function enlazarImportar() {
+  $('#i-ok').onclick = async () => {
+    let texto = $('#i-texto').value.trim();
+    const f = $('#i-arch').files && $('#i-arch').files[0];
+    try {
+      if (!texto && f) texto = await f.text();
+      if (!texto) return aviso('Elige el archivo o pega su contenido.', true);
+      let obj;
+      try { obj = JSON.parse(texto); } catch (e) { return aviso('El archivo no se pudo leer: está incompleto o no es el archivo del administrador.', true); }
+      const r = await DB.importarCatalogo(obj);
+      aviso(`Catálogo importado: ${r.productos} productos, ${r.enviosNuevos} envío${r.enviosNuevos === 1 ? '' : 's'} nuevo${r.enviosNuevos === 1 ? '' : 's'}, versión ${r.version}`);
+      await recargar();
+      await despuesDeImportar();
+    } catch (e) {
+      aviso(e.message || 'No se pudo importar.', true);
+    }
+  };
+}
+
+/* Si quien tenía la sesión ya no existe o fue desactivado, se le saca. */
+async function despuesDeImportar() {
+  if (!estado.sesion) return pantallaInicio();
+  const d = estado.dependientes.find(x => x.id === estado.sesion.dependienteId);
+  if (!d || !d.activo) { aviso('El administrador desactivó tu usuario.', true); salir(); }
+}
+
+/* ---------- entrar y salir ---------- */
+
+function pantallaImportarInicial() {
+  $('#menu').innerHTML = '';
+  $('#vista').innerHTML = `<h2>Primera vez</h2>
+    <p>Esta tablet todavía no tiene el catálogo. Pídele al administrador el archivo y cárgalo aquí.</p>
+    ${bloqueImportar('Cargar catálogo')}`;
+  enlazarImportar();
+}
+
+async function pantallaInicio() {
+  estado.sesion = null;
+  estado.carrito = [];
+  cerrarPanel();
+  $('#barra-carrito').hidden = true;
+  pintarTitulo();
+  if (!estado.productos.length || !estado.catalogoFecha) return pantallaImportarInicial();
+  const deps = estado.dependientes.filter(d => d.activo).sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  if (!deps.length) {
+    $('#vista').innerHTML = `<h2>Sin dependientes</h2><p class="vacio">El catálogo no trae dependientes activos. Pídele al administrador uno nuevo.</p>${bloqueImportar('Actualizar catálogo')}`;
+    return enlazarImportar();
+  }
+  $('#menu').innerHTML = '';
+  $('#vista').innerHTML = `<h2>Entrar</h2>
+    <div class="campo"><span>¿Quién eres?</span>${selector('l-dep', { titulo: 'Dependiente', opciones: deps.map(d => d.id), etiquetas: Object.fromEntries(deps.map(d => [d.id, d.nombre])), vacio: 'Elige tu nombre…' })}</div>
+    <form id="l-form">
+      <label>Tu código (6 números)<input id="l-cod" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></label>
+      <p class="nota" id="l-msg"></p>
+      <button class="primario grande" id="l-ok" type="submit">Entrar</button>
+    </form>`;
+  enlazarSelectores($('#vista'));
+  $('#l-cod').oninput = e => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6); };
+  $('#l-form').onsubmit = async ev => {
+    ev.preventDefault();
+    const msg = t => { $('#l-msg').textContent = t; };
+    const id = valorSel('l-dep');
+    if (!id) return msg('Elige tu nombre.');
+    const cod = $('#l-cod').value;
+    const dep = estado.dependientes.find(d => d.id === id);
+    const intentos = await DB.leerConfig('intentos', { fallos: 0, hasta: 0 });
+    if (intentos.hasta > Date.now()) return msg(`Demasiados intentos. Espera ${Math.ceil((intentos.hasta - Date.now()) / 1000)} s.`);
+    if (await codigoCorrecto(dep, cod)) {
+      await DB.guardarConfig('intentos', { fallos: 0, hasta: 0 });
+      return iniciarSesion(dep);
+    }
+    intentos.fallos++;
+    if (intentos.fallos >= MAX_FALLOS) intentos.hasta = Date.now() + Math.min(30 * 2 ** (intentos.fallos - MAX_FALLOS), 600) * 1000;
+    await DB.guardarConfig('intentos', intentos);
+    $('#l-cod').value = '';
+    msg(intentos.hasta > Date.now() ? `Código incorrecto. Espera ${Math.ceil((intentos.hasta - Date.now()) / 1000)} s.` : `Código incorrecto. Te quedan ${MAX_FALLOS - intentos.fallos} intento${MAX_FALLOS - intentos.fallos === 1 ? '' : 's'}.`);
+  };
+}
+
+async function iniciarSesion(dep) {
+  let t = await DB.turnoAbierto();
+  if (t && t.dependienteId !== dep.id) {
+    $('#l-msg').textContent = `Hay un turno abierto de ${t.dependiente}. El cambio de turno se hace con los dos códigos.`;
+    return;
+  }
+  if (!t) t = await DB.abrirTurno({ dependienteId: dep.id, dependiente: dep.nombre, fondo: 0 });
+  estado.sesion = { dependienteId: dep.id, nombre: dep.nombre, turnoId: t.id };
+  estado.pestana = 'vender';
+  estado.busqueda = '';
+  await recargar();
+}
+
+function salir() {
+  estado.sesion = null;
+  estado.carrito = [];
+  cerrarPanel();
+  pantallaInicio();
+}
+
+/* ---------- arranque ---------- */
+
+(async () => {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* no pasa nada */ }
+  $('#btn-salir').onclick = salir;
+  $('#btn-carrito').onclick = abrirCarrito;
+  try {
+    if (!(crypto && crypto.subtle)) {
+      $('#vista').innerHTML = '<h2>No se puede abrir</h2><p>Abre la app desde su dirección https (la de siempre).</p>';
+      return;
+    }
+    await recargar();
+    await pantallaInicio();
+  } catch (e) {
+    $('#vista').innerHTML = `<h2>Error</h2><p>No se pudo abrir la base de datos: ${esc(e.message || e)}</p>`;
+  }
+})();
