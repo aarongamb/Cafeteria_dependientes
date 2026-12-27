@@ -173,7 +173,7 @@ function pintarBarraCarrito() {
   const n = estado.carrito.reduce((s, l) => s + l.cantidad, 0);
   const b = $('#barra-carrito');
   b.hidden = !(estado.sesion && n && estado.pestana === 'vender');
-  if (!b.hidden) $('#btn-carrito').textContent = `🛒 ${n} · Total ${fmtPrecio(totalCarrito())}  ▲`;
+  if (!b.hidden) $('#btn-carrito').innerHTML = `<span>🛒 ${n} ${n === 1 ? 'artículo' : 'artículos'}</span><b>COBRAR $${fmtPrecio(totalCarrito())}</b>`;
 }
 
 const totalCarrito = () => estado.carrito.reduce((s, l) => s + l.cantidad * l.precio, 0);
@@ -189,42 +189,55 @@ function pintar() {
 
 /* ----- vender ----- */
 
-function agregarAlCarrito(p, f) {
+const cantEnCarrito = (id, fmt) => (estado.carrito.find(x => x.productoId === id && x.formato === fmt) || {}).cantidad || 0;
+
+function agregarAlCarrito(p, f, d = 1) {
   const l = estado.carrito.find(x => x.productoId === p.id && x.formato === f.nombre);
-  if (l) l.cantidad++;
-  else estado.carrito.push({ productoId: p.id, nombre: p.nombre, formato: f.nombre, unidadesPor: f.unidades, precio: f.precio, cantidad: 1 });
+  if (l) { l.cantidad += d; if (l.cantidad < 1) estado.carrito.splice(estado.carrito.indexOf(l), 1); }
+  else if (d > 0) estado.carrito.push({ productoId: p.id, nombre: p.nombre, formato: f.nombre, unidadesPor: f.unidades, precio: f.precio, cantidad: 1 });
   pintarBarraCarrito();
-  aviso(`+1 ${nombreTipo(f.nombre)} de ${p.nombre}`);
 }
 
 function vistaVender() {
   const st = mapaStock();
+  // lo que más se vende sale primero; lo agotado, al final
+  const vendido = {};
+  for (const v of estado.ventas) for (const l of v.lineas) vendido[l.productoId] = (vendido[l.productoId] || 0) + l.unidades;
   const cats = ['Todas', ...new Set(estado.productos.filter(p => vendibles(p).length).map(p => p.categoria))];
   $('#vista').innerHTML = `
-    <input id="v-q" type="search" placeholder="Buscar producto…" autocomplete="off" value="${esc(estado.busqueda)}">
+    <div class="buscador"><input id="v-q" type="search" placeholder="🔍 Buscar producto…" autocomplete="off" value="${esc(estado.busqueda)}"></div>
     <div class="chips">${cats.map(c => `<button class="chip${c === estado.categoria ? ' activo' : ''}" data-c="${esc(c)}">${esc(c)}</button>`).join('')}</div>
     <div id="v-lista"></div>
-    <div style="height:70px"></div>`;
+    <div style="height:90px"></div>`;
   const lista = () => {
     const q = norm(estado.busqueda);
     const ps = estado.productos
       .filter(p => vendibles(p).length && (estado.categoria === 'Todas' || p.categoria === estado.categoria) && (!q || norm(p.nombre).includes(q)))
-      .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+      .sort((a, b) => ((st[b.id] || 0) > 0) - ((st[a.id] || 0) > 0)
+        || (q ? norm(b.nombre).startsWith(q) - norm(a.nombre).startsWith(q) : 0)
+        || (vendido[b.id] || 0) - (vendido[a.id] || 0)
+        || a.nombre.localeCompare(b.nombre, 'es'));
     const ver = ps.slice(0, estado.limite);
     $('#v-lista').innerHTML = ver.map(p => {
       const u = st[p.id] || 0;
       return `<div class="fila-prod${u <= 0 ? ' sin' : ''}">
-        <b>${esc(p.nombre)}</b>
-        <div class="stock${u <= 0 ? ' cero' : ''}">${esc(textoStock(p, u))}</div>
-        <div class="botones-precio">${vendibles(p).map(f => `<button data-p="${esc(p.id)}" data-f="${esc(f.nombre)}">${esc(f.nombre)}<small>${fmtPrecio(f.precio)}</small></button>`).join('')}</div>
+        <div class="cab-prod"><b>${esc(p.nombre)}</b>${u <= 0 ? '<span class="agotado">Agotado</span>' : ''}</div>
+        <div class="botones-precio">${vendibles(p).map(f => {
+          const n = cantEnCarrito(p.id, f.nombre);
+          const falta = f.unidades * (n + 1) > u;
+          return `<div class="opc">${n ? `<button class="menos" aria-label="Quitar uno" data-p="${esc(p.id)}" data-f="${esc(f.nombre)}" data-d="-1">−</button>` : ''}
+            <button class="fmt${n ? ' en' : ''}${falta ? ' falta' : ''}" data-p="${esc(p.id)}" data-f="${esc(f.nombre)}" data-d="1">
+              <span class="fn">${esc(f.nombre)}</span><span class="pr">$${fmtPrecio(f.precio)}</span>${n ? `<i class="cnt">${n}</i>` : ''}
+            </button></div>`;
+        }).join('')}</div>
       </div>`;
-    }).join('') || '<p class="vacio">Ningún producto con ese nombre.</p>'
-      + '';
+    }).join('') || '<p class="vacio">Ningún producto con ese nombre.</p>';
     if (ps.length > ver.length) $('#v-lista').insertAdjacentHTML('beforeend', `<button class="sec grande" id="v-mas">Mostrar más (${ps.length - ver.length})</button>`);
-    $$('#v-lista .botones-precio button').forEach(b => {
+    $$('#v-lista .opc button').forEach(b => {
       b.onclick = () => {
         const p = estado.productos.find(x => x.id === b.dataset.p);
-        agregarAlCarrito(p, p.formatos.find(f => f.nombre === b.dataset.f));
+        agregarAlCarrito(p, p.formatos.find(f => f.nombre === b.dataset.f), Number(b.dataset.d));
+        lista();
       };
     });
     const mas = $('#v-mas');
@@ -243,16 +256,16 @@ function abrirCarrito() {
     <h2>Carrito</h2>
     <div id="c-lineas">${estado.carrito.map((l, i) => `
       <div class="linea-carrito">
-        <div><b>${esc(l.nombre)}</b><br><small>${esc(l.formato)} · ${fmtPrecio(l.precio)} c/u · <b>${fmtPrecio(l.cantidad * l.precio)}</b></small></div>
+        <div><b>${esc(l.nombre)}</b><br><small>${esc(l.formato)} · $${fmtPrecio(l.precio)} c/u · <b>$${fmtPrecio(l.cantidad * l.precio)}</b></small></div>
         <div class="cant"><button class="sec" data-i="${i}" data-d="-1">−</button><b>${l.cantidad}</b><button class="sec" data-i="${i}" data-d="1">+</button></div>
       </div>`).join('')}</div>
-    <div class="total-grande">Total ${fmtPrecio(total)}</div>
+    <div class="total-grande">Total $${fmtPrecio(total)}</div>
     <div class="metodos">
       <button id="c-efe" type="button">💵 Efectivo</button>
       <button id="c-tra" type="button">📲 Transferencia</button>
     </div>
     <div id="c-vuelto"></div>
-    <button class="primario grande" id="c-ok">Registrar venta</button>
+    <button class="primario grande" id="c-ok">Registrar venta · $${fmtPrecio(total)}</button>
     <button class="sec grande" id="c-cerrar" style="margin-top:10px">Seguir vendiendo</button>`);
   $('#c-cerrar').onclick = () => { cerrarPanel(); pintarBarraCarrito(); };
   $$('.linea-carrito button').forEach(b => {
@@ -283,7 +296,7 @@ function abrirCarrito() {
   $('#c-efe').onclick = () => marcar('efectivo');
   $('#c-tra').onclick = () => marcar('transferencia');
   $('#c-ok').onclick = async () => {
-    if (!metodo) return aviso('Elige cómo pagó el cliente.', true);
+    if (!metodo) return aviso('Toca 💵 Efectivo o 📲 Transferencia.', true);
     // ¿alguna línea deja el stock en negativo?
     const st = mapaStock();
     const pedido = {};
