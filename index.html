@@ -31,6 +31,7 @@
   .barra input { margin:0; flex:1; }
   .chips { display:flex; gap:6px; overflow-x:auto; padding:10px 0; }
   .chip { white-space:nowrap; padding:8px 14px; min-height:38px; border-radius:20px; background:#fff; border:1px solid var(--borde); }
+  .chip.activo { background:var(--cafe); color:#fff; border-color:var(--cafe); font-weight:700; }
   .chip.on { background:var(--cafe); color:#fff; border-color:var(--cafe); }
   .tarjeta { background:#fff; border:1px solid var(--borde); border-radius:10px; padding:12px; margin-bottom:8px; cursor:pointer; }
   .fila { display:flex; justify-content:space-between; gap:8px; align-items:center; }
@@ -137,6 +138,24 @@
   .opc .fmt.falta { background:#9a8b83; }
   .opc .fmt.en { background:var(--acento); }
   .opc .cnt { position:absolute; top:-8px; right:-6px; min-width:26px; height:26px; line-height:26px; padding:0 6px; border-radius:13px; background:#1b1b1b; color:#fff; font-style:normal; font-weight:800; font-size:15px; text-align:center; }
+  .modo-venta { display:grid; grid-template-columns:1fr 1fr; gap:8px; padding-top:8px; }
+  .modo-venta button { min-height:50px; font-size:17px; background:#fff; color:var(--texto); border:2px solid var(--borde); }
+  .modo-venta button.on { background:var(--cafe); color:#fff; border-color:var(--cafe); font-weight:800; }
+  #vz-mic { margin:10px 0; min-height:72px; font-size:22px; }
+  #vz-mic.grabando { background:#b3261e; }
+  #vz-txt { width:100%; font-size:17px; }
+  .vz-linea { background:#fff; border:1px solid var(--borde); border-radius:12px; padding:10px 12px; margin:10px 0; }
+  .vz-linea.rev { border:2px solid var(--acento); background:#fff7ec; }
+  .vz-linea.no { border:2px solid #b3261e; background:#fdeceb; }
+  .vz-t { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .vz-nombre { background:none; color:var(--texto); font-size:18px; font-weight:800; padding:4px 0; min-height:40px; text-align:left; }
+  .vz-sub { font-weight:800; font-size:18px; }
+  .vz-nota { color:#a35a00; font-weight:700; font-size:14px; margin:2px 0 6px; }
+  .vz-formatos { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; }
+  .vz-acc { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px; }
+  .vz-acc .cant { display:flex; align-items:center; gap:8px; margin-right:auto; }
+  .vz-acc .cant button { width:48px; min-height:48px; padding:0; font-size:24px; }
+  .vz-acc .cant b { min-width:28px; text-align:center; font-size:20px; }
   #barra-carrito { position:fixed; left:0; right:0; bottom:calc(58px + env(safe-area-inset-bottom)); z-index:6; padding:0 12px; }
   #barra-carrito button { width:100%; min-height:58px; font-size:18px; display:flex; justify-content:space-between; align-items:center; padding:0 18px; background:var(--acento); color:#fff; border-radius:12px; box-shadow:0 2px 10px rgba(0,0,0,.25); }
   #barra-carrito[hidden] { display:none; }
@@ -164,6 +183,7 @@
 <div id="panel"></div>
 <div id="selector" hidden></div>
 <div id="aviso"></div>
+<script src="voz.js"></script>
 <script src="db.js"></script>
 <script src="app.js"></script>
 </body>

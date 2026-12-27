@@ -17,7 +17,7 @@ const hora = t => new Date(t).toLocaleTimeString('es', { hour: '2-digit', minute
 
 const estado = {
   establecimiento: 'Cafetería', version: 0, catalogoFecha: 0,
-  productos: [], dependientes: [], envios: [], ventas: [],
+  productos: [], dependientes: [], envios: [], ventas: [], voz: { texto: '', lineas: [] },
   sesion: null,           // { dependienteId, nombre, turnoId }
   turno: null,
   carrito: [],
@@ -182,7 +182,7 @@ function pintar() {
   pintarTitulo();
   if (!estado.sesion) { $('#menu').innerHTML = ''; $('#barra-carrito').hidden = true; return; }
   pintarMenu();
-  const v = { vender: vistaVender, stock: vistaStock, entradas: vistaEntradas, turno: vistaTurno, mas: vistaMas }[estado.pestana];
+  const v = { vender: vistaVender, voz: vistaVoz, stock: vistaStock, entradas: vistaEntradas, turno: vistaTurno, mas: vistaMas }[estado.pestana];
   v();
   pintarBarraCarrito();
 }
@@ -205,6 +205,7 @@ function vistaVender() {
   for (const v of estado.ventas) for (const l of v.lineas) vendido[l.productoId] = (vendido[l.productoId] || 0) + l.unidades;
   const cats = ['Todas', ...new Set(estado.productos.filter(p => vendibles(p).length).map(p => p.categoria))];
   $('#vista').innerHTML = `
+    <div class="modo-venta"><button class="sec on" type="button">✍️ Anotar</button><button class="sec" type="button" id="v-voz">🎤 Dictar</button></div>
     <div class="buscador"><input id="v-q" type="search" placeholder="🔍 Buscar producto…" autocomplete="off" value="${esc(estado.busqueda)}"></div>
     <div class="chips">${cats.map(c => `<button class="chip${c === estado.categoria ? ' activo' : ''}" data-c="${esc(c)}">${esc(c)}</button>`).join('')}</div>
     <div id="v-lista"></div>
@@ -243,9 +244,121 @@ function vistaVender() {
     const mas = $('#v-mas');
     if (mas) mas.onclick = () => { estado.limite += 60; lista(); };
   };
+  $('#v-voz').onclick = () => { estado.pestana = 'voz'; pintar(); window.scrollTo(0, 0); };
   $('#v-q').oninput = e => { estado.busqueda = e.target.value; estado.limite = 60; lista(); };
   $$('.chip').forEach(b => { b.onclick = () => { estado.categoria = b.dataset.c; estado.limite = 60; vistaVender(); }; });
   lista();
+}
+
+/* ----- vender dictando: la app propone, el dependiente revisa ----- */
+
+function formatoMasUsado() {
+  const c = {};
+  for (const v of estado.ventas) for (const l of v.lineas) { c[l.productoId] = c[l.productoId] || {}; c[l.productoId][l.formato] = (c[l.productoId][l.formato] || 0) + l.cantidad; }
+  const r = {};
+  for (const id in c) r[id] = Object.keys(c[id]).sort((x, y) => c[id][y] - c[id][x])[0];
+  return r;
+}
+
+function elegirProductoVoz(alElegir) {
+  const s = $('#selector');
+  const ps = estado.productos.filter(vendibles_ok).sort((x, y) => x.nombre.localeCompare(y.nombre, 'es'));
+  s.innerHTML = `<div class="sel-hoja" role="dialog"><h3>Elegir producto</h3>
+    <input id="sel-q" type="search" placeholder="Buscar…" autocomplete="off">
+    <div class="sel-lista" id="sel-lista"></div>
+    <button type="button" class="sec grande" id="sel-cerrar">Cancelar</button></div>`;
+  s.hidden = false;
+  const pintarLista = () => {
+    const q = norm($('#sel-q').value);
+    const fs = ps.filter(p => !q || norm(p.nombre).includes(q)).slice(0, 80);
+    $('#sel-lista').innerHTML = fs.map(p => `<button type="button" data-v="${esc(p.id)}">${esc(p.nombre)}</button>`).join('') || '<p class="vacio">Nada con ese texto.</p>';
+    $$('#sel-lista button').forEach(b => { b.onclick = () => { cerrarSelector(); alElegir(estado.productos.find(x => x.id === b.dataset.v)); }; });
+  };
+  pintarLista();
+  $('#sel-q').oninput = pintarLista;
+  $('#sel-cerrar').onclick = cerrarSelector;
+  s.onclick = ev => { if (ev.target === s) cerrarSelector(); };
+}
+const vendibles_ok = p => vendibles(p).length > 0;
+
+let _rec = null;
+function vistaVoz() {
+  const v = estado.voz;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  $('#vista').innerHTML = `
+    <div class="modo-venta"><button class="sec" type="button" id="vz-atras">✍️ Anotar</button><button class="sec on" type="button">🎤 Dictar</button></div>
+    <button class="primario grande" id="vz-mic" type="button">🎤 Tocar y hablar</button>
+    <label class="campo"><span>Lo que se entendió (puedes corregirlo, escribirlo o dictarlo con el teclado)</span>
+      <textarea id="vz-txt" rows="3" placeholder="Ej: tres Hollywood, una pizza y dos refrescos">${esc(v.texto)}</textarea></label>
+    <button class="sec grande" id="vz-ent" type="button">Entender pedido</button>
+    <div id="vz-res"></div>
+    <div style="height:90px"></div>`;
+  const txt = $('#vz-txt');
+  const mic = $('#vz-mic');
+  let oyendo = false;
+  const entender = () => {
+    v.texto = txt.value;
+    v.lineas = Voz.interpretar(v.texto, estado.productos, formatoMasUsado());
+    pintaRes();
+  };
+  const pintaRes = () => {
+    const prod = id => estado.productos.find(p => p.id === id);
+    const fmt = (p, n) => p.formatos.find(f => f.nombre === n);
+    const total = v.lineas.reduce((s, l) => { const p = l.productoId && prod(l.productoId); const f = p && fmt(p, l.formato); return s + (f ? f.precio * l.cantidad : 0); }, 0);
+    const pend = v.lineas.filter(l => l.estado !== 'ok').length;
+    $('#vz-res').innerHTML = (v.lineas.length ? `<h2>Revisa el pedido</h2>` : '') + v.lineas.map((l, i) => {
+      const p = l.productoId && prod(l.productoId);
+      if (!p) return `<div class="vz-linea no"><div class="vz-t"><b>No encontré:</b> “${esc(l.texto)}”</div>
+        <div class="vz-acc"><button type="button" class="sec" data-a="prod" data-i="${i}">Elegir producto</button><button type="button" class="sec" data-a="del" data-i="${i}">Quitar</button></div></div>`;
+      const f = fmt(p, l.formato);
+      const nota = l.estado === 'supuesto' ? 'Supuse este formato: ¿es el correcto?' : l.estado === 'dudoso' ? '¿Es este producto?' : '';
+      return `<div class="vz-linea ${l.estado === 'ok' ? '' : 'rev'}">
+        <div class="vz-t"><button type="button" class="vz-nombre" data-a="prod" data-i="${i}">${esc(p.nombre)} ✎</button>
+          <span class="vz-sub">$${fmtPrecio(f.precio * l.cantidad)}</span></div>
+        ${nota ? `<div class="vz-nota">${nota}</div>` : ''}
+        <div class="vz-formatos">${vendibles(p).map(x => `<button type="button" class="chip${x.nombre === l.formato ? ' activo' : ''}" data-a="fmt" data-i="${i}" data-f="${esc(x.nombre)}">${esc(x.nombre)} $${fmtPrecio(x.precio)}</button>`).join('')}</div>
+        <div class="vz-acc"><div class="cant"><button class="sec" type="button" data-a="q" data-d="-1" data-i="${i}">−</button><b>${l.cantidad}</b><button class="sec" type="button" data-a="q" data-d="1" data-i="${i}">+</button></div>
+          ${l.estado !== 'ok' ? `<button type="button" class="primario" data-a="ok" data-i="${i}">✔ Está bien</button>` : ''}
+          <button type="button" class="sec" data-a="del" data-i="${i}">Quitar</button></div></div>`;
+    }).join('') + (v.lineas.length ? `<button class="sec grande" type="button" id="vz-mas">＋ Añadir otro producto</button>
+      <div class="total-grande">Total $${fmtPrecio(total)}</div>
+      <button class="primario grande" id="vz-cobrar" type="button"${pend ? ' disabled' : ''}>${pend ? `Falta revisar ${pend}` : 'Pasar al cobro'}</button>` : '');
+    $$('#vz-res [data-a]').forEach(b => {
+      b.onclick = () => {
+        const i = Number(b.dataset.i), l = v.lineas[i], a = b.dataset.a;
+        if (a === 'del') v.lineas.splice(i, 1);
+        else if (a === 'q') { l.cantidad = Math.max(1, l.cantidad + Number(b.dataset.d)); }
+        else if (a === 'fmt') { l.formato = b.dataset.f; l.estado = 'ok'; }
+        else if (a === 'ok') l.estado = 'ok';
+        else if (a === 'prod') { elegirProductoVoz(p => { const vs = vendibles(p); l.productoId = p.id; if (!l.formato || !vs.find(f => f.nombre === l.formato)) l.formato = (formatoMasUsado()[p.id] && vs.find(f => f.nombre === formatoMasUsado()[p.id]) ? formatoMasUsado()[p.id] : vs[vs.length - 1].nombre); l.estado = 'ok'; pintaRes(); }); return; }
+        pintaRes();
+      };
+    });
+    if ($('#vz-mas')) $('#vz-mas').onclick = () => elegirProductoVoz(p => { const vs = vendibles(p); v.lineas.push({ productoId: p.id, formato: vs[vs.length - 1].nombre, cantidad: 1, estado: 'supuesto', texto: p.nombre }); pintaRes(); });
+    if ($('#vz-cobrar')) $('#vz-cobrar').onclick = () => {
+      if (v.lineas.some(l => l.estado !== 'ok')) return aviso('Revisa las líneas marcadas.', true);
+      v.lineas.forEach(l => { const p = prod(l.productoId); agregarAlCarrito(p, fmt(p, l.formato), l.cantidad); });
+      estado.voz = { texto: '', lineas: [] };
+      estado.pestana = 'vender';
+      pintar();
+      abrirCarrito();
+    };
+  };
+  $('#vz-atras').onclick = () => { if (_rec && oyendo) try { _rec.abort(); } catch (e) {} estado.pestana = 'vender'; pintar(); };
+  $('#vz-ent').onclick = () => { if (!txt.value.trim()) return aviso('Di o escribe el pedido primero.', true); entender(); };
+  mic.onclick = () => {
+    if (oyendo) { _rec.stop(); return; }
+    if (!SR) return aviso('Este navegador no tiene dictado. Usa el micrófono del teclado en la casilla.', true);
+    _rec = new SR();
+    _rec.lang = 'es-419'; _rec.continuous = true; _rec.interimResults = true;
+    const base = txt.value.trim() ? txt.value.trim() + ' ' : '';
+    _rec.onresult = e => { let t = ''; for (let i = 0; i < e.results.length; i++) t += e.results[i][0].transcript + ' '; txt.value = base + t.trim(); };
+    _rec.onerror = e => aviso(e.error === 'network' ? 'Sin internet: el dictado no funciona. Usa el micrófono del teclado o escribe.' : e.error === 'not-allowed' ? 'Permite el micrófono en el navegador.' : e.error === 'no-speech' ? 'No se oyó nada. Intenta otra vez.' : 'No se pudo escuchar (' + e.error + ').', true);
+    _rec.onend = () => { oyendo = false; if (!$('#vz-mic')) return; mic.textContent = '🎤 Tocar y hablar'; mic.classList.remove('grabando'); if (txt.value.trim()) entender(); };
+    try { _rec.start(); oyendo = true; mic.textContent = '⏹ Tocar para terminar'; mic.classList.add('grabando'); } catch (e) { aviso('No se pudo iniciar el micrófono.', true); }
+  };
+  txt.oninput = () => { v.texto = txt.value; };
+  if (v.lineas.length) pintaRes();
 }
 
 function abrirCarrito() {
