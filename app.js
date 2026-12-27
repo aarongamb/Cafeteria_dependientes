@@ -17,7 +17,7 @@ const hora = t => new Date(t).toLocaleTimeString('es', { hour: '2-digit', minute
 
 const estado = {
   establecimiento: 'Cafetería', version: 0, catalogoFecha: 0,
-  productos: [], dependientes: [], envios: [], ventas: [], voz: { texto: '', lineas: [] },
+  productos: [], dependientes: [], envios: [], ventas: [], voz: { texto: '', lineas: [] }, modo: 'anotar', apodos: {}, guardado: null, desdeVoz: false,
   sesion: null,           // { dependienteId, nombre, turnoId }
   turno: null,
   carrito: [],
@@ -172,7 +172,7 @@ function pintarTitulo() {
 function pintarBarraCarrito() {
   const n = estado.carrito.reduce((s, l) => s + l.cantidad, 0);
   const b = $('#barra-carrito');
-  b.hidden = !(estado.sesion && n && estado.pestana === 'vender');
+  b.hidden = !(estado.sesion && n && estado.pestana === 'vender' && estado.modo !== 'voz');
   if (!b.hidden) $('#btn-carrito').innerHTML = `<span>🛒 ${n} ${n === 1 ? 'artículo' : 'artículos'}</span><b>COBRAR $${fmtPrecio(totalCarrito())}</b>`;
 }
 
@@ -182,7 +182,7 @@ function pintar() {
   pintarTitulo();
   if (!estado.sesion) { $('#menu').innerHTML = ''; $('#barra-carrito').hidden = true; return; }
   pintarMenu();
-  const v = { vender: vistaVender, voz: vistaVoz, stock: vistaStock, entradas: vistaEntradas, turno: vistaTurno, mas: vistaMas }[estado.pestana];
+  const v = { vender: estado.modo === 'voz' ? vistaVoz : vistaVender, voz: vistaVoz, stock: vistaStock, entradas: vistaEntradas, turno: vistaTurno, mas: vistaMas }[estado.pestana];
   v();
   pintarBarraCarrito();
 }
@@ -244,7 +244,7 @@ function vistaVender() {
     const mas = $('#v-mas');
     if (mas) mas.onclick = () => { estado.limite += 60; lista(); };
   };
-  $('#v-voz').onclick = () => { estado.pestana = 'voz'; pintar(); window.scrollTo(0, 0); };
+  $('#v-voz').onclick = () => { cambiarModo('voz'); };
   $('#v-q').oninput = e => { estado.busqueda = e.target.value; estado.limite = 60; lista(); };
   $$('.chip').forEach(b => { b.onclick = () => { estado.categoria = b.dataset.c; estado.limite = 60; vistaVender(); }; });
   lista();
@@ -281,16 +281,38 @@ function elegirProductoVoz(alElegir) {
 }
 const vendibles_ok = p => vendibles(p).length > 0;
 
+async function aprender(l, p) {
+  // si el dependiente corrige un producto, la próxima vez que se oiga lo mismo ya sabe cuál es
+  const clave = Voz.clave(l.texto, p);
+  if (!clave || (l.productoId === p.id && l.estado === 'ok')) return;
+  estado.apodos[clave] = p.id;
+  await DB.guardarConfig('apodos', estado.apodos);
+  aviso(`Aprendido: “${clave}” = ${p.nombre}`);
+}
 let _rec = null;
+async function cambiarModo(m) {
+  estado.modo = m;
+  estado.pestana = 'vender';
+  if (estado.sesion) await DB.guardarConfig('modo_' + estado.sesion.dependienteId, m);   // cada dependiente conserva su forma de vender
+  pintar(); window.scrollTo(0, 0);
+}
+function finCobroVoz(vendida) {
+  if (!estado.desdeVoz) return;
+  estado.desdeVoz = false;
+  estado.carrito = estado.guardado || [];      // el carrito de "Anotar" queda como estaba
+  estado.guardado = null;
+  if (vendida) estado.voz = { texto: '', lineas: [] };   // pantalla limpia para el próximo pedido
+}
+
 function vistaVoz() {
   const v = estado.voz;
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   $('#vista').innerHTML = `
     <div class="modo-venta"><button class="sec" type="button" id="vz-atras">✍️ Anotar</button><button class="sec on" type="button">🎤 Dictar</button></div>
     <button class="primario grande" id="vz-mic" type="button">🎤 Tocar y hablar</button>
-    <label class="campo"><span>Lo que se entendió (puedes corregirlo, escribirlo o dictarlo con el teclado) <small>· dictado v3</small></span>
+    <label class="campo"><span>Lo que se entendió (puedes corregirlo, escribirlo o dictarlo con el teclado) <small>· dictado v4</small></span>
       <textarea id="vz-txt" rows="3" placeholder="Ej: tres Hollywood, una pizza y dos refrescos">${esc(v.texto)}</textarea></label>
-    <button class="sec grande" id="vz-ent" type="button">Entender pedido</button>
+    <div class="doble"><button class="sec grande" id="vz-ent" type="button">Entender pedido</button><button class="sec grande peligro" id="vz-borrar" type="button">🗑 Borrar todo</button></div>
     <div id="vz-res"></div>
     <div style="height:90px"></div>`;
   const txt = $('#vz-txt');
@@ -298,7 +320,7 @@ function vistaVoz() {
   let oyendo = false;
   const entender = () => {
     v.texto = txt.value;
-    v.lineas = Voz.interpretar(v.texto, estado.productos, formatoMasUsado(), mapaStock());
+    v.lineas = Voz.interpretar(v.texto, estado.productos, formatoMasUsado(), mapaStock(), estado.apodos);
     pintaRes();
   };
   const pintaRes = () => {
@@ -331,21 +353,26 @@ function vistaVoz() {
         else if (a === 'q') { l.cantidad = Math.max(1, l.cantidad + Number(b.dataset.d)); }
         else if (a === 'fmt') { l.formato = b.dataset.f; l.estado = 'ok'; }
         else if (a === 'ok') l.estado = 'ok';
-        else if (a === 'prod') { elegirProductoVoz(p => { const vs = vendibles(p); l.productoId = p.id; if (!l.formato || !vs.find(f => f.nombre === l.formato)) l.formato = (formatoMasUsado()[p.id] && vs.find(f => f.nombre === formatoMasUsado()[p.id]) ? formatoMasUsado()[p.id] : vs[vs.length - 1].nombre); l.estado = 'ok'; pintaRes(); }); return; }
+        else if (a === 'prod') { elegirProductoVoz(p => { aprender(l, p); const vs = vendibles(p); l.productoId = p.id; if (!l.formato || !vs.find(f => f.nombre === l.formato)) l.formato = (formatoMasUsado()[p.id] && vs.find(f => f.nombre === formatoMasUsado()[p.id]) ? formatoMasUsado()[p.id] : vs[vs.length - 1].nombre); l.estado = 'ok'; pintaRes(); }); return; }
         pintaRes();
       };
     });
     if ($('#vz-mas')) $('#vz-mas').onclick = () => elegirProductoVoz(p => { const vs = vendibles(p); v.lineas.push({ productoId: p.id, formato: vs[vs.length - 1].nombre, cantidad: 1, estado: 'supuesto', texto: p.nombre }); pintaRes(); });
     if ($('#vz-cobrar')) $('#vz-cobrar').onclick = () => {
       if (v.lineas.some(l => l.estado !== 'ok')) return aviso('Revisa las líneas marcadas.', true);
-      v.lineas.forEach(l => { const p = prod(l.productoId); agregarAlCarrito(p, fmt(p, l.formato), l.cantidad); });
-      estado.voz = { texto: '', lineas: [] };
-      estado.pestana = 'vender';
-      pintar();
+      estado.guardado = estado.carrito;
+      estado.carrito = v.lineas.map(l => { const p = prod(l.productoId), f = fmt(p, l.formato); return { productoId: p.id, nombre: p.nombre, formato: f.nombre, unidadesPor: f.unidades, precio: f.precio, cantidad: l.cantidad }; });
+      estado.desdeVoz = true;
       abrirCarrito();
     };
   };
-  $('#vz-atras').onclick = () => { if (_rec && oyendo) try { _rec.abort(); } catch (e) {} estado.pestana = 'vender'; pintar(); };
+  $('#vz-atras').onclick = () => { if (_rec && oyendo) try { _rec.abort(); } catch (e) {} cambiarModo('anotar'); };
+  $('#vz-borrar').onclick = () => {
+    if (_rec && oyendo) { try { _rec.abort(); } catch (e) {} }
+    oyendo = false; siguen = false; acum = '';
+    estado.voz = { texto: '', lineas: [] };
+    vistaVoz();
+  };
   $('#vz-ent').onclick = () => { if (!txt.value.trim()) return aviso('Di o escribe el pedido primero.', true); entender(); };
     let acum = txt.value.trim();
     let siguen = true, ultimo = '';
@@ -385,7 +412,7 @@ function vistaVoz() {
 }
 
 function abrirCarrito() {
-  if (!estado.carrito.length) return cerrarPanel();
+  if (!estado.carrito.length) { cerrarPanel(); finCobroVoz(false); return pintar(); }
   const total = totalCarrito();
   let metodo = '';
   abrirPanel(`
@@ -403,7 +430,7 @@ function abrirCarrito() {
     <div id="c-vuelto"></div>
     <button class="primario grande" id="c-ok">Registrar venta · $${fmtPrecio(total)}</button>
     <button class="sec grande" id="c-cerrar" style="margin-top:10px">Seguir vendiendo</button>`);
-  $('#c-cerrar').onclick = () => { cerrarPanel(); pintarBarraCarrito(); };
+  $('#c-cerrar').onclick = () => { cerrarPanel(); const v = estado.desdeVoz; finCobroVoz(false); if (v) pintar(); else pintarBarraCarrito(); };
   $$('.linea-carrito button').forEach(b => {
     b.onclick = () => {
       const l = estado.carrito[Number(b.dataset.i)];
@@ -452,6 +479,7 @@ function abrirCarrito() {
       estado.carrito = [];
       estado.busqueda = '';
       cerrarPanel();
+      if (estado.desdeVoz) { estado.carrito = estado.guardado || []; estado.guardado = null; estado.desdeVoz = false; estado.voz = { texto: '', lineas: [] }; }
       aviso(`Venta registrada: ${fmtPrecio(v.total)} (${metodo})${v.vuelto ? ' · vuelto ' + fmtPrecio(v.vuelto) : ''}`);
       await recargar();
     } catch (e) {
@@ -630,6 +658,9 @@ async function iniciarSesion(dep) {
   estado.sesion = { dependienteId: dep.id, nombre: dep.nombre, turnoId: t.id };
   estado.pestana = 'vender';
   estado.busqueda = '';
+  estado.modo = await DB.leerConfig('modo_' + dep.id, 'anotar');
+  estado.apodos = await DB.leerConfig('apodos', {});
+  estado.voz = { texto: '', lineas: [] };
   await recargar();
 }
 

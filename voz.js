@@ -52,7 +52,7 @@ const Voz = (() => {
     return [null, segTokens];
   };
 
-  function interpretar(texto, productos, historial = {}, stock = null) {
+  function interpretar(texto, productos, historial = {}, stock = null, apodos = {}) {
     const vendibles = productos.filter(p => p.formatos.some(f => f.precio != null));
     const bruto = norm(String(texto || '').replace(/[,;.\n]+/g, ' , '))
       .replace(/\b(mas|ademas|tambien)\b/g, ',')
@@ -71,7 +71,12 @@ const Voz = (() => {
       const palabras = toks.filter(t => !RELLENO.has(t) || false);
       // probar con todos los productos; el formato dicho se quita antes de comparar el nombre
       let mejor = null, segundo = 0;
-      for (const p of vendibles) {
+      // ¿algo que el dependiente ya corrigió antes? ("jolibud" = Hollywood)
+      const frase = ' ' + toks.join(' ') + ' ';
+      const aprendido = Object.keys(apodos).filter(k => frase.includes(' ' + k + ' ')).sort((x, y) => y.length - x.length)[0];
+      const pa = aprendido && vendibles.find(p => p.id === apodos[aprendido]);
+      if (pa) { mejor = { p: pa, f: formatoEnTexto(toks.filter(t => !aprendido.split(' ').includes(t)), pa)[0], s: 1 }; }
+      if (!mejor) for (const p of vendibles) {
         const [f, resto] = formatoEnTexto(toks, p);
         const claves = resto.filter(t => !RELLENO.has(t) && t.length > 1);
         let s = puntuar(claves.length ? claves : palabras, p);
@@ -117,6 +122,11 @@ const Voz = (() => {
     }
     return w.join(' ');
   }
-  return { interpretar, norm, limpiar };
+  // palabras “que identifican” lo dicho: sin cantidad, sin relleno y sin el nombre del formato
+  function clave(texto, p) {
+    const fs = new Set(p.formatos.map(f => sing(norm(f.nombre))));
+    return norm(texto).split(' ').filter(t => t && !/^\d+$/.test(t) && !(t in NUM) && !RELLENO.has(t) && !fs.has(sing(t))).join(' ');
+  }
+  return { interpretar, norm, limpiar, clave };
 })();
 if (typeof module !== 'undefined') module.exports = Voz;
