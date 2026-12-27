@@ -298,7 +298,7 @@ function vistaVoz() {
   let oyendo = false;
   const entender = () => {
     v.texto = txt.value;
-    v.lineas = Voz.interpretar(v.texto, estado.productos, formatoMasUsado());
+    v.lineas = Voz.interpretar(v.texto, estado.productos, formatoMasUsado(), mapaStock());
     pintaRes();
   };
   const pintaRes = () => {
@@ -311,7 +311,8 @@ function vistaVoz() {
       if (!p) return `<div class="vz-linea no"><div class="vz-t"><b>No encontré:</b> “${esc(l.texto)}”</div>
         <div class="vz-acc"><button type="button" class="sec" data-a="prod" data-i="${i}">Elegir producto</button><button type="button" class="sec" data-a="del" data-i="${i}">Quitar</button></div></div>`;
       const f = fmt(p, l.formato);
-      const nota = l.estado === 'supuesto' ? 'Supuse este formato: ¿es el correcto?' : l.estado === 'dudoso' ? '¿Es este producto?' : '';
+      const hay = mapaStock()[p.id] || 0, pide = l.cantidad * f.unidades;
+      const nota = pide > hay ? (hay <= 0 ? 'Según el sistema está agotado.' : 'Según el sistema solo quedan ' + textoStock(p, hay) + '.') : l.estado === 'supuesto' ? 'Supuse este formato: ¿es el correcto?' : l.estado === 'dudoso' ? '¿Es este producto?' : '';
       return `<div class="vz-linea ${l.estado === 'ok' ? '' : 'rev'}">
         <div class="vz-t"><button type="button" class="vz-nombre" data-a="prod" data-i="${i}">${esc(p.nombre)} ✎</button>
           <span class="vz-sub">$${fmtPrecio(f.precio * l.cantidad)}</span></div>
@@ -346,17 +347,35 @@ function vistaVoz() {
   };
   $('#vz-atras').onclick = () => { if (_rec && oyendo) try { _rec.abort(); } catch (e) {} estado.pestana = 'vender'; pintar(); };
   $('#vz-ent').onclick = () => { if (!txt.value.trim()) return aviso('Di o escribe el pedido primero.', true); entender(); };
-  mic.onclick = () => {
-    if (oyendo) { _rec.stop(); return; }
-    if (!SR) return aviso('Este navegador no tiene dictado. Usa el micrófono del teclado en la casilla.', true);
-    _rec = new SR();
-    _rec.lang = 'es-419'; _rec.continuous = true; _rec.interimResults = true;
-    const base = txt.value.trim() ? txt.value.trim() + ' ' : '';
-    _rec.onresult = e => { let t = ''; for (let i = 0; i < e.results.length; i++) t += e.results[i][0].transcript + ' '; txt.value = base + t.trim(); };
-    _rec.onerror = e => aviso(e.error === 'network' ? 'Sin internet: el dictado no funciona. Usa el micrófono del teclado o escribe.' : e.error === 'not-allowed' ? 'Permite el micrófono en el navegador.' : e.error === 'no-speech' ? 'No se oyó nada. Intenta otra vez.' : 'No se pudo escuchar (' + e.error + ').', true);
-    _rec.onend = () => { oyendo = false; if (!$('#vz-mic')) return; mic.textContent = '🎤 Tocar y hablar'; mic.classList.remove('grabando'); if (txt.value.trim()) entender(); };
-    try { _rec.start(); oyendo = true; mic.textContent = '⏹ Tocar para terminar'; mic.classList.add('grabando'); } catch (e) { aviso('No se pudo iniciar el micrófono.', true); }
-  };
+    let acum = txt.value.trim();
+    let siguen = true;
+    const nueva = () => {
+      _rec = new SR();
+      _rec.lang = 'es-419'; _rec.continuous = false; _rec.interimResults = false;   // una frase por vuelta: así Android no repite lo ya dicho
+      _rec.onresult = e => {
+        const r = e.results[e.results.length - 1];
+        if (r && r.isFinal) { acum = (acum + ' ' + r[0].transcript).trim(); txt.value = acum; v.texto = acum; }
+      };
+      _rec.onerror = e => {
+        if (e.error === 'no-speech') return;   // silencio: sigue escuchando
+        siguen = false;
+        aviso(e.error === 'network' ? 'Sin internet: el dictado no funciona. Usa el micrófono del teclado o escribe.' : e.error === 'not-allowed' ? 'Permite el micrófono en el navegador.' : 'No se pudo escuchar (' + e.error + ').', true);
+      };
+      _rec.onend = () => {
+        if (siguen && $('#vz-mic') && oyendo) { try { nueva(); _rec.start(); return; } catch (e) { /* cae al cierre */ } }
+        oyendo = false;
+        if (!$('#vz-mic')) return;
+        mic.textContent = '🎤 Tocar y hablar'; mic.classList.remove('grabando');
+        if (txt.value.trim()) entender();
+      };
+    };
+    mic.onclick = () => {
+      if (oyendo) { siguen = false; oyendo = false; try { _rec.stop(); } catch (e) {} return; }
+      if (!SR) return aviso('Este navegador no tiene dictado. Usa el micrófono del teclado en la casilla.', true);
+      acum = txt.value.trim(); siguen = true;
+      nueva();
+      try { _rec.start(); oyendo = true; mic.textContent = '⏹ Tocar para terminar'; mic.classList.add('grabando'); } catch (e) { aviso('No se pudo iniciar el micrófono.', true); }
+    };
   txt.oninput = () => { v.texto = txt.value; };
   if (v.lineas.length) pintaRes();
 }

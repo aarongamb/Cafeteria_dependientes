@@ -52,7 +52,7 @@ const Voz = (() => {
     return [null, segTokens];
   };
 
-  function interpretar(texto, productos, historial = {}) {
+  function interpretar(texto, productos, historial = {}, stock = null) {
     const vendibles = productos.filter(p => p.formatos.some(f => f.precio != null));
     const bruto = norm(String(texto || '').replace(/[,;.\n]+/g, ' , '))
       .replace(/\b(mas|ademas|tambien)\b/g, ',')
@@ -74,7 +74,8 @@ const Voz = (() => {
       for (const p of vendibles) {
         const [f, resto] = formatoEnTexto(toks, p);
         const claves = resto.filter(t => !RELLENO.has(t) && t.length > 1);
-        const s = puntuar(claves.length ? claves : palabras, p);
+        let s = puntuar(claves.length ? claves : palabras, p);
+        if (stock && s > 0.3) s += (stock[p.id] || 0) > 0 ? 0.05 : -0.08;   // con existencias gana; agotado solo si no hay otra
         if (!mejor || s > mejor.s) { if (mejor) segundo = Math.max(segundo, mejor.s); mejor = { p, f, s }; }
         else segundo = Math.max(segundo, s);
       }
