@@ -310,7 +310,7 @@ function vistaVoz() {
   $('#vista').innerHTML = `
     <div class="modo-venta"><button class="sec" type="button" id="vz-atras">✍️ Anotar</button><button class="sec on" type="button">🎤 Dictar</button></div>
     <button class="primario grande" id="vz-mic" type="button">🎤 Tocar y hablar</button>
-    <label class="campo"><span>Lo que se entendió (puedes corregirlo, escribirlo o dictarlo con el teclado) <small>· dictado v4</small></span>
+    <label class="campo"><span>Lo que se entendió (puedes corregirlo, escribirlo o dictarlo con el teclado) <small>· dictado v5</small></span>
       <textarea id="vz-txt" rows="3" placeholder="Ej: tres Hollywood, una pizza y dos refrescos">${esc(v.texto)}</textarea></label>
     <div class="doble"><button class="sec grande" id="vz-ent" type="button">Entender pedido</button><button class="sec grande peligro" id="vz-borrar" type="button">🗑 Borrar todo</button></div>
     <div id="vz-res"></div>

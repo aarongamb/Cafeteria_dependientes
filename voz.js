@@ -124,8 +124,11 @@ const Voz = (() => {
   }
   // palabras “que identifican” lo dicho: sin cantidad, sin relleno y sin el nombre del formato
   function clave(texto, p) {
+    // solo lo que NO se parece al nombre del producto: es lo que el reconocedor oyó mal ("miami" para "mayabe")
     const fs = new Set(p.formatos.map(f => sing(norm(f.nombre))));
-    return norm(texto).split(' ').filter(t => t && !/^\d+$/.test(t) && !(t in NUM) && !RELLENO.has(t) && !fs.has(sing(t))).join(' ');
+    const pal = norm(p.nombre).split(' ').filter(Boolean);
+    return norm(texto).split(' ').filter(t => t && !/^\d+$/.test(t) && !(t in NUM) && !RELLENO.has(t) && !fs.has(sing(t))
+      && !pal.some(w => puntoPalabra(t, w) >= 0.6)).join(' ');
   }
   return { interpretar, norm, limpiar, clave };
 })();
