@@ -288,7 +288,7 @@ function vistaVoz() {
   $('#vista').innerHTML = `
     <div class="modo-venta"><button class="sec" type="button" id="vz-atras">✍️ Anotar</button><button class="sec on" type="button">🎤 Dictar</button></div>
     <button class="primario grande" id="vz-mic" type="button">🎤 Tocar y hablar</button>
-    <label class="campo"><span>Lo que se entendió (puedes corregirlo, escribirlo o dictarlo con el teclado)</span>
+    <label class="campo"><span>Lo que se entendió (puedes corregirlo, escribirlo o dictarlo con el teclado) <small>· dictado v3</small></span>
       <textarea id="vz-txt" rows="3" placeholder="Ej: tres Hollywood, una pizza y dos refrescos">${esc(v.texto)}</textarea></label>
     <button class="sec grande" id="vz-ent" type="button">Entender pedido</button>
     <div id="vz-res"></div>
@@ -348,13 +348,15 @@ function vistaVoz() {
   $('#vz-atras').onclick = () => { if (_rec && oyendo) try { _rec.abort(); } catch (e) {} estado.pestana = 'vender'; pintar(); };
   $('#vz-ent').onclick = () => { if (!txt.value.trim()) return aviso('Di o escribe el pedido primero.', true); entender(); };
     let acum = txt.value.trim();
-    let siguen = true;
+    let siguen = true, ultimo = '';
     const nueva = () => {
+      ultimo = '';
       _rec = new SR();
       _rec.lang = 'es-419'; _rec.continuous = false; _rec.interimResults = false;   // una frase por vuelta: así Android no repite lo ya dicho
       _rec.onresult = e => {
+        // Android a veces entrega la misma frase varias veces: se toma SOLO el último resultado y se reemplaza, nunca se suma
         const r = e.results[e.results.length - 1];
-        if (r && r.isFinal) { acum = (acum + ' ' + r[0].transcript).trim(); txt.value = acum; v.texto = acum; }
+        if (r && r[0]) { ultimo = r[0].transcript; txt.value = Voz.limpiar((acum + ' ' + ultimo).trim()); v.texto = txt.value; }
       };
       _rec.onerror = e => {
         if (e.error === 'no-speech') return;   // silencio: sigue escuchando
@@ -362,6 +364,8 @@ function vistaVoz() {
         aviso(e.error === 'network' ? 'Sin internet: el dictado no funciona. Usa el micrófono del teclado o escribe.' : e.error === 'not-allowed' ? 'Permite el micrófono en el navegador.' : 'No se pudo escuchar (' + e.error + ').', true);
       };
       _rec.onend = () => {
+        acum = Voz.limpiar((acum + ' ' + ultimo).trim()); ultimo = '';
+        txt.value = acum; v.texto = acum;
         if (siguen && $('#vz-mic') && oyendo) { try { nueva(); _rec.start(); return; } catch (e) { /* cae al cierre */ } }
         oyendo = false;
         if (!$('#vz-mic')) return;

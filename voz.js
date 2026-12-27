@@ -104,6 +104,19 @@ const Voz = (() => {
     }
     return juntas;
   }
-  return { interpretar, norm };
+  /* quita repeticiones seguidas que mete el reconocedor ("una cajetilla una cajetilla una cajetilla" → una vez).
+     Solo si algo se repite 3 veces o más seguidas, para no borrar pedidos reales como "dos dos". */
+  function limpiar(texto) {
+    let w = String(texto || '').split(/\s+/).filter(Boolean);
+    for (let n = 6; n >= 1; n--) {
+      for (let i = 0; i + 3 * n <= w.length; i++) {
+        let veces = 1;
+        while (i + (veces + 1) * n <= w.length && w.slice(i, i + n).join(' ').toLowerCase() === w.slice(i + veces * n, i + (veces + 1) * n).join(' ').toLowerCase()) veces++;
+        if (veces >= 3) { w.splice(i + n, (veces - 1) * n); }
+      }
+    }
+    return w.join(' ');
+  }
+  return { interpretar, norm, limpiar };
 })();
 if (typeof module !== 'undefined') module.exports = Voz;
