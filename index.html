@@ -27,6 +27,21 @@
   .sec { background:#e8dccb; }
   #nueva-version { position:fixed; left:0; right:0; top:56px; z-index:50; padding:0 12px; }
   #nueva-version button { width:100%; min-height:52px; background:#1b5e20; color:#fff; font-weight:800; font-size:16px; border-radius:12px; box-shadow:0 4px 14px rgba(0,0,0,.3); }
+  .sin-clic { cursor:default; }
+  .tabla-cuadre { overflow-x:auto; background:#fff; border:1px solid var(--borde); border-radius:10px; margin-top:8px; }
+  .tabla-cuadre table { border-collapse:collapse; width:100%; min-width:500px; font-size:13px; }
+  .tabla-cuadre th, .tabla-cuadre td { padding:8px 6px; border-bottom:1px solid var(--borde); text-align:right; vertical-align:top; }
+  .tabla-cuadre thead th { position:sticky; top:0; background:var(--cafe); color:#fff; font-size:12px; text-align:right; }
+  .tabla-cuadre thead th:first-child, .tabla-cuadre tbody th { text-align:left; position:sticky; left:0; background:#fff; min-width:120px; max-width:150px; font-weight:700; }
+  .tabla-cuadre thead th:first-child { background:var(--cafe); z-index:2; }
+  .tabla-cuadre .cierre-c { font-weight:800; background:#faf6ee; }
+  .tabla-cuadre .dinero { font-weight:800; white-space:nowrap; }
+  .fila-cuadre { cursor:pointer; }
+  .fila-cuadre.agotado-f th, .fila-cuadre.agotado-f td { background:#fdeceb; }
+  .fila-cuadre.marcado th, .fila-cuadre.marcado td { background:#fff3e0; }
+  .etq { display:block; font-style:normal; font-size:11px; font-weight:800; color:#b3261e; }
+  .etq.naranja { color:#a35a00; }
+  .tabla-cuadre .separador td { background:#eadfcb; text-align:center; font-weight:700; color:var(--suave); padding:10px 6px; }
   .punto { color:#ffb74d; font-size:11px; vertical-align:top; }
   .alerta-dif { background:#fdeceb; border:2px solid #b3261e; border-radius:10px; padding:10px; margin:10px 0; }
   .ok-dif { background:#e8f5e9; border:2px solid #2e7d32; border-radius:10px; padding:10px; margin:10px 0; }

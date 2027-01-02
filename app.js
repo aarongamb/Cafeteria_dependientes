@@ -1,8 +1,8 @@
-const APP_VERSION = 'v9';   // debe coincidir con el número de cafeteria-dep-vN en sw.js
+const APP_VERSION = 'v10';   // debe coincidir con el número de cafeteria-dep-vN en sw.js
 /* app.js — App de los dependientes: entrar, vender, ver stock y entradas, resumen del turno.
    No tiene costos, ni lotes, ni nada del administrador: solo catálogo, precios y envíos. */
 
-const MENU = [['vender', 'Vender'], ['stock', 'Stock'], ['entradas', 'Entradas'], ['turno', 'Turno'], ['mas', 'Más']];
+const MENU = [['vender', 'Vender'], ['stock', 'Stock'], ['entradas', 'Entradas'], ['turno', 'Cuadre'], ['mas', 'Más']];
 const MAX_FALLOS = 5;
 const ITER_MIN = 1000;
 
@@ -11,14 +11,15 @@ const $$ = (sel, raiz = document) => [...raiz.querySelectorAll(sel)];
 const esc = t => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const norm = t => String(t == null ? '' : t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
 const din = c => (c / 100).toFixed(2);
-const fmtPrecio = c => (c == null ? '' : c % 100 === 0 ? String(c / 100) : din(c));
+const fmtNum = c => (c == null ? '' : c % 100 === 0 ? String(c / 100) : din(c));
+const fmtPrecio = c => (c == null ? '' : '$' + fmtNum(c));   // todo el dinero se muestra con $ para no confundirlo con cantidades
 const aCentavos = t => /^\d+([.,]\d{1,2})?$/.test(String(t).trim()) ? Math.round(parseFloat(String(t).trim().replace(',', '.')) * 100) : null;
 const fechaHora = t => new Date(t).toLocaleString('es');
 const hora = t => new Date(t).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' });
 
 const estado = {
   establecimiento: 'Cafetería', version: 0, catalogoFecha: 0,
-  productos: [], dependientes: [], envios: [], ventas: [], cierres: [], voz: { texto: '', lineas: [] }, modo: 'anotar', apodos: {}, guardado: null, desdeVoz: false,
+  productos: [], dependientes: [], envios: [], ventas: [], cierres: [], voz: { texto: '', lineas: [] }, conteos: {}, verVentas: false, modo: 'anotar', apodos: {}, guardado: null, desdeVoz: false,
   sesion: null,           // { dependienteId, nombre, turnoId }
   turno: null,
   carrito: [],
@@ -129,6 +130,8 @@ async function recargar() {
     DB.leerConfig('establecimiento', 'Cafetería'), DB.leerConfig('versionCatalogo', 0), DB.leerConfig('catalogoFecha', 0),
     DB.turnoAbierto()
   ]);
+  const cont = await DB.leerConfig('conteos', null);
+  estado.conteos = cont && turno && cont.turnoId === turno.id ? cont.items : {};
   Object.assign(estado, { productos, dependientes, envios, ventas, cierres, establecimiento, version, catalogoFecha, turno });
   pintar();
 }
@@ -138,6 +141,8 @@ function mapaStock() {
   const m = {};
   for (const e of estado.envios) m[e.productoId] = (m[e.productoId] || 0) + e.unidades;
   for (const v of estado.ventas) for (const l of v.lineas) m[l.productoId] = (m[l.productoId] || 0) - l.unidades;
+  // lo que los dependientes anotaron en un cierre como diferencia real (faltantes o sobrantes) también cuenta
+  for (const c of estado.cierres) for (const d of c.diferencias || []) m[d.productoId] = (m[d.productoId] || 0) + d.delta;
   return m;
 }
 
@@ -153,6 +158,38 @@ function textoStock(p, unidades) {
   }
   if (resto > 0) partes.push(`${resto} u`);
   return partes.length > 1 ? partes.slice(0, -1).join(', ') + ' y ' + partes[partes.length - 1] : partes[0];
+}
+
+/* Cantidad en formatos para la tabla: “21 cajetillas y 19 cigarrillos”; 0 → “0”; negativo → “−3 u (sin existencia)” */
+function cantTexto(p, u) {
+  if (u === 0) return '0';
+  if (u < 0) return `−${-u} u`;
+  return textoStock(p, u);
+}
+
+/* El cuadre de un turno: por producto, lo que había al empezar, lo que entró, lo que salió (vendido) y lo que debe quedar.
+   Inicio = lo del turno anterior: envíos que ya estaban + ajustes de cierres anteriores − ventas anteriores. Todo en unidades. */
+function calcularCuadre(t) {
+  const fin = t.fin || Infinity;
+  const f = { ini: {}, ent: {}, sal: {}, saldo: {} };
+  const suma = (o, k, n) => { o[k] = (o[k] || 0) + n; };
+  for (const e of estado.envios) {
+    const imp = e.importado || 0;
+    if (imp < t.inicio) suma(f.ini, e.productoId, e.unidades);
+    else if (imp <= fin) suma(f.ent, e.productoId, e.unidades);
+  }
+  for (const c of estado.cierres) if (c.fin <= t.inicio) for (const d of c.diferencias || []) suma(f.ini, d.productoId, d.delta);
+  for (const v of estado.ventas) {
+    if (v.turnoId === t.id) for (const l of v.lineas) { suma(f.sal, l.productoId, l.unidades); suma(f.saldo, l.productoId, l.subtotal); }
+    else if (v.fecha < t.inicio) for (const l of v.lineas) suma(f.ini, l.productoId, -l.unidades);
+  }
+  const filas = estado.productos.map(p => {
+    const ini = f.ini[p.id] || 0, ent = f.ent[p.id] || 0, sal = f.sal[p.id] || 0;
+    return { p, ini, ent, sal, cie: ini + ent - sal, saldo: f.saldo[p.id] || 0 };
+  });
+  const vendidos = filas.filter(r => r.sal > 0).sort((x, y) => y.saldo - x.saldo || y.sal - x.sal || x.p.nombre.localeCompare(y.p.nombre, 'es'));
+  const sinVenta = filas.filter(r => r.sal === 0).sort((x, y) => x.p.nombre.localeCompare(y.p.nombre, 'es'));
+  return { vendidos, sinVenta, todas: filas };
 }
 
 const vendibles = p => p.formatos.filter(f => f.precio != null).sort((a, b) => b.unidades - a.unidades);
@@ -175,7 +212,7 @@ function pintarBarraCarrito() {
   const n = estado.carrito.reduce((s, l) => s + l.cantidad, 0);
   const b = $('#barra-carrito');
   b.hidden = !(estado.sesion && n && estado.pestana === 'vender' && estado.modo !== 'voz');
-  if (!b.hidden) $('#btn-carrito').innerHTML = `<span>🛒 ${n} ${n === 1 ? 'artículo' : 'artículos'}</span><b>COBRAR $${fmtPrecio(totalCarrito())}</b>`;
+  if (!b.hidden) $('#btn-carrito').innerHTML = `<span>🛒 ${n} ${n === 1 ? 'artículo' : 'artículos'}</span><b>COBRAR ${fmtPrecio(totalCarrito())}</b>`;
 }
 
 const totalCarrito = () => estado.carrito.reduce((s, l) => s + l.cantidad * l.precio, 0);
@@ -230,7 +267,7 @@ function vistaVender() {
           const falta = f.unidades * (n + 1) > u;
           return `<div class="opc">${n ? `<button class="menos" aria-label="Quitar uno" data-p="${esc(p.id)}" data-f="${esc(f.nombre)}" data-d="-1">−</button>` : ''}
             <button class="fmt${n ? ' en' : ''}${falta ? ' falta' : ''}" data-p="${esc(p.id)}" data-f="${esc(f.nombre)}" data-d="1">
-              <span class="fn">${esc(f.nombre)}</span><span class="pr">$${fmtPrecio(f.precio)}</span>${n ? `<i class="cnt">${n}</i>` : ''}
+              <span class="fn">${esc(f.nombre)}</span><span class="pr">${fmtPrecio(f.precio)}</span>${n ? `<i class="cnt">${n}</i>` : ''}
             </button></div>`;
         }).join('')}</div>
       </div>`;
@@ -339,14 +376,14 @@ function vistaVoz() {
       const nota = pide > hay ? (hay <= 0 ? 'Según el sistema está agotado.' : 'Según el sistema solo quedan ' + textoStock(p, hay) + '.') : l.estado === 'supuesto' ? 'Supuse este formato: ¿es el correcto?' : l.estado === 'dudoso' ? '¿Es este producto?' : '';
       return `<div class="vz-linea ${l.estado === 'ok' ? '' : 'rev'}">
         <div class="vz-t"><button type="button" class="vz-nombre" data-a="prod" data-i="${i}">${esc(p.nombre)} ✎</button>
-          <span class="vz-sub">$${fmtPrecio(f.precio * l.cantidad)}</span></div>
+          <span class="vz-sub">${fmtPrecio(f.precio * l.cantidad)}</span></div>
         ${nota ? `<div class="vz-nota">${nota}</div>` : ''}
-        <div class="vz-formatos">${vendibles(p).map(x => `<button type="button" class="chip${x.nombre === l.formato ? ' activo' : ''}" data-a="fmt" data-i="${i}" data-f="${esc(x.nombre)}">${esc(x.nombre)} $${fmtPrecio(x.precio)}</button>`).join('')}</div>
+        <div class="vz-formatos">${vendibles(p).map(x => `<button type="button" class="chip${x.nombre === l.formato ? ' activo' : ''}" data-a="fmt" data-i="${i}" data-f="${esc(x.nombre)}">${esc(x.nombre)} ${fmtPrecio(x.precio)}</button>`).join('')}</div>
         <div class="vz-acc"><div class="cant"><button class="sec" type="button" data-a="q" data-d="-1" data-i="${i}">−</button><b>${l.cantidad}</b><button class="sec" type="button" data-a="q" data-d="1" data-i="${i}">+</button></div>
           ${l.estado !== 'ok' ? `<button type="button" class="primario" data-a="ok" data-i="${i}">✔ Está bien</button>` : ''}
           <button type="button" class="sec" data-a="del" data-i="${i}">Quitar</button></div></div>`;
     }).join('') + (v.lineas.length ? `<button class="sec grande" type="button" id="vz-mas">＋ Añadir otro producto</button>
-      <div class="total-grande">Total $${fmtPrecio(total)}</div>
+      <div class="total-grande">Total ${fmtPrecio(total)}</div>
       <button class="primario grande" id="vz-cobrar" type="button"${pend ? ' disabled' : ''}>${pend ? `Falta revisar ${pend}` : 'Pasar al cobro'}</button>` : '');
     $$('#vz-res [data-a]').forEach(b => {
       b.onclick = () => {
@@ -421,16 +458,16 @@ function abrirCarrito() {
     <h2>Carrito</h2>
     <div id="c-lineas">${estado.carrito.map((l, i) => `
       <div class="linea-carrito">
-        <div><b>${esc(l.nombre)}</b><br><small>${esc(l.formato)} · $${fmtPrecio(l.precio)} c/u · <b>$${fmtPrecio(l.cantidad * l.precio)}</b></small></div>
+        <div><b>${esc(l.nombre)}</b><br><small>${esc(l.formato)} · ${fmtPrecio(l.precio)} c/u · <b>${fmtPrecio(l.cantidad * l.precio)}</b></small></div>
         <div class="cant"><button class="sec" data-i="${i}" data-d="-1">−</button><b>${l.cantidad}</b><button class="sec" data-i="${i}" data-d="1">+</button></div>
       </div>`).join('')}</div>
-    <div class="total-grande">Total $${fmtPrecio(total)}</div>
+    <div class="total-grande">Total ${fmtPrecio(total)}</div>
     <div class="metodos">
       <button id="c-efe" type="button">💵 Efectivo</button>
       <button id="c-tra" type="button">📲 Transferencia</button>
     </div>
     <div id="c-vuelto"></div>
-    <button class="primario grande" id="c-ok">Registrar venta · $${fmtPrecio(total)}</button>
+    <button class="primario grande" id="c-ok">Registrar venta · ${fmtPrecio(total)}</button>
     <button class="sec grande" id="c-cerrar" style="margin-top:10px">Seguir vendiendo</button>`);
   $('#c-cerrar').onclick = () => { cerrarPanel(); const v = estado.desdeVoz; finCobroVoz(false); if (v) pintar(); else pintarBarraCarrito(); };
   $$('.linea-carrito button').forEach(b => {
@@ -533,25 +570,75 @@ function resumenVentas(vs) {
 
 function vistaTurno() {
   const t = estado.turno;
-  if (!t) { $('#vista').innerHTML = '<h2>Turno</h2><p class="vacio">No hay turno abierto.</p>'; return; }
-  const vs = estado.ventas.filter(v => v.turnoId === t.id).sort((a, b) => b.fecha - a.fecha);
+  if (!t) { $('#vista').innerHTML = '<h2>Cuadre</h2><p class="vacio">No hay turno abierto.</p>'; return; }
+  const vs = estado.ventas.filter(v => v.turnoId === t.id).sort((x, y) => y.fecha - x.fecha);
   const r = resumenVentas(vs);
-  $('#vista').innerHTML = `<h2>Turno</h2>
-    <div class="tarjeta">
-      <p>Abierto por <b>${esc(t.dependiente)}</b> a las ${esc(hora(t.inicio))}</p>
+  const { vendidos, sinVenta } = calcularCuadre(t);
+  const fila = x => {
+    const real = estado.conteos[x.p.id];
+    const marcado = real != null && real !== x.cie;
+    const agot = x.sal > 0 && x.cie <= 0;
+    return `<tr class="fila-cuadre${agot ? ' agotado-f' : ''}${marcado ? ' marcado' : ''}" data-p="${esc(x.p.id)}">
+      <th scope="row">${esc(x.p.nombre)}${agot ? `<i class="etq">${x.cie < 0 ? 'VENDIDO SIN EXISTENCIA' : 'AGOTADO'}</i>` : ''}${marcado ? `<i class="etq naranja">Hay ${esc(cantTexto(x.p, real))} · ${real < x.cie ? 'faltan' : 'sobran'} ${esc(cantTexto(x.p, Math.abs(real - x.cie)))}</i>` : ''}</th>
+      <td>${esc(cantTexto(x.p, x.ini))}</td><td>${x.ent ? esc(cantTexto(x.p, x.ent)) : '—'}</td><td>${x.sal ? esc(cantTexto(x.p, x.sal)) : '—'}</td>
+      <td class="cierre-c">${esc(cantTexto(x.p, x.cie))}</td><td class="dinero">${x.saldo ? fmtPrecio(x.saldo) : '—'}</td></tr>`;
+  };
+  $('#vista').innerHTML = `<h2>Cuadre</h2>
+    <div class="tarjeta sin-clic">
+      <p>Turno de <b>${esc(t.dependiente)}</b> desde las ${esc(hora(t.inicio))}</p>
       <div class="resumen-caja">
-        <span>Efectivo al empezar</span><b>${fmtPrecio(t.fondo || 0)}</b>
         <span>Ventas</span><b>${r.n}</b>
         <span>Efectivo</span><b>${fmtPrecio(r.efectivo)}</b>
         <span>Transferencia</span><b>${fmtPrecio(r.transferencia)}</b>
         <span><b>Total vendido</b></span><b>${fmtPrecio(r.total)}</b>
+        <span>Para vueltos (dejado por el turno anterior)</span><b>${fmtPrecio(t.fondo || 0)}</b>
+        <span><b>Debería haber en caja</b></span><b>${fmtPrecio((t.fondo || 0) + r.efectivo)}</b>
       </div>
     </div>
     <button class="primario grande" id="t-cerrar" type="button">Cerrar turno / cambio de turno</button>
-    <h3>Ventas del turno</h3>
-    ${vs.length ? `<ul class="lista-simple">${vs.slice(0, 100).map(v => `<li><b>${fmtPrecio(v.total)}</b> · ${esc(v.metodo)} · ${esc(hora(v.fecha))}<small>${v.lineas.map(l => `${l.cantidad} ${esc(nombreTipo(l.formato, l.cantidad !== 1))} ${esc(l.nombre)}`).join(', ')}</small></li>`).join('')}</ul>` : '<p class="vacio">Todavía no hay ventas.</p>'}`;
+    <p class="nota">Compara la columna <b>Cierre</b> con lo que hay en el estante. Si algo no coincide, toca ese producto y anota cuánto hay de verdad.</p>
+    <div class="tabla-cuadre"><table>
+      <thead><tr><th>Producto</th><th>Inicio</th><th>Entrada</th><th>Salidas</th><th>Cierre</th><th>Ventas $</th></tr></thead>
+      <tbody>${vendidos.map(fila).join('')}
+      <tr class="separador"><td colspan="6">${vendidos.length ? 'Productos que no se vendieron en este turno' : 'Todavía no se ha vendido nada en este turno'}</td></tr>
+      ${sinVenta.map(fila).join('')}</tbody></table></div>
+    <button class="sec grande" id="t-ventas" type="button" style="margin-top:12px">${estado.verVentas ? 'Ocultar' : 'Ver'} las ventas del turno (${vs.length})</button>
+    ${estado.verVentas ? (vs.length ? `<ul class="lista-simple">${vs.slice(0, 100).map(v => `<li><b>${fmtPrecio(v.total)}</b> · ${esc(v.metodo)} · ${esc(hora(v.fecha))}<small>${v.lineas.map(l => `${l.cantidad} ${esc(nombreTipo(l.formato, l.cantidad !== 1))} ${esc(l.nombre)}`).join(', ')}</small></li>`).join('')}</ul>` : '<p class="vacio">Todavía no hay ventas.</p>') : ''}`;
   $('#t-cerrar').onclick = abrirCierre;
+  $('#t-ventas').onclick = () => { estado.verVentas = !estado.verVentas; vistaTurno(); };
+  $$('.fila-cuadre').forEach(tr => { tr.onclick = () => abrirConteo(tr.dataset.p); });
 }
+
+/* El dependiente cuenta el estante y anota cuánto hay de verdad de un producto (uno por formato: rueda, cajetilla, cigarrillo…) */
+function abrirConteo(id) {
+  const t = estado.turno;
+  const x = calcularCuadre(t).todas.find(r => r.p.id === id);
+  if (!x) return;
+  const fs = [...x.p.formatos].sort((m, n) => n.unidades - m.unidades);
+  const real = estado.conteos[id];
+  const reparto = real == null ? {} : (() => { let rest = real; const o = {}; for (const f of fs) { o[f.nombre] = Math.floor(rest / f.unidades); rest -= o[f.nombre] * f.unidades; } return o; })();
+  abrirPanel(`<h2>${esc(x.p.nombre)}</h2>
+    <p>El sistema dice que debe quedar: <b>${esc(cantTexto(x.p, x.cie))}</b>.</p>
+    <p>Cuenta el estante y escribe cuánto hay de verdad:</p>
+    ${fs.map((f, k) => `<label>${esc(nombreTipo(f.nombre, true))}<input class="k-fmt" data-u="${f.unidades}" inputmode="numeric" autocomplete="off" placeholder="0" value="${reparto[f.nombre] ? reparto[f.nombre] : ''}"></label>`).join('')}
+    <p class="nota" id="k-res"></p>
+    <button class="primario grande" id="k-guardar" type="button">Guardar</button>
+    ${real != null ? '<button class="sec grande" id="k-quitar" type="button" style="margin-top:10px">Quitar la diferencia</button>' : ''}
+    <button class="sec grande" id="k-no" type="button" style="margin-top:10px">Cancelar</button>`);
+  const total = () => $$('.k-fmt').reduce((s, el) => s + (parseInt(el.value, 10) || 0) * Number(el.dataset.u), 0);
+  const res = () => { const n = total(); $('#k-res').textContent = `Hay de verdad: ${cantTexto(x.p, n)}` + (n === x.cie ? ' · coincide' : n < x.cie ? ` · faltan ${cantTexto(x.p, x.cie - n)}` : ` · sobran ${cantTexto(x.p, n - x.cie)}`); };
+  $$('.k-fmt').forEach(el => { el.oninput = () => { el.value = el.value.replace(/\D/g, '').slice(0, 5); res(); }; });
+  res();
+  $('#k-no').onclick = cerrarPanel;
+  if ($('#k-quitar')) $('#k-quitar').onclick = async () => { delete estado.conteos[id]; await guardarConteos(); cerrarPanel(); vistaTurno(); };
+  $('#k-guardar').onclick = async () => {
+    const n = total();
+    if (n === x.cie) delete estado.conteos[id]; else estado.conteos[id] = n;
+    await guardarConteos();
+    cerrarPanel(); vistaTurno();
+  };
+}
+const guardarConteos = () => DB.guardarConfig('conteos', { turnoId: estado.turno && estado.turno.id, items: estado.conteos });
 
 /* ---------- cierre y cambio de turno ---------- */
 
@@ -568,15 +655,15 @@ async function verificarCodigo(dep, cod) {
 const soloNumeros = el => { el.oninput = () => { el.value = el.value.replace(/\D/g, '').slice(0, 6); }; };
 const dif = d => d === 0 ? 'Cuadra' : d > 0 ? `Sobran ${fmtPrecio(d)}` : `Faltan ${fmtPrecio(-d)}`;
 
-/* Pantalla de quien recibe el turno. Cuenta primero (a ciegas) y solo después ve lo que declaró quien salía.
-   opciones: { titulo, intro, declarado (centavos|null), dep (ya verificado) | deps (lista para elegir), sinSaliente, alFinal(relevo, estado, motivo) } */
+/* Pantalla de quien recibe el turno. Ve lo que declaró quien salía, cuenta la caja y firma con su código.
+   opciones: { titulo, intro, detalle (html con lo que declaró quien salía), declarado (centavos|null), dep (ya verificado) | deps (lista para elegir), sinSaliente, alFinal(relevo, estado, motivo) } */
 function pantallaRecibir(o) {
   let bloqueado = false, rechazo = false, pedirMotivo = !!o.sinSaliente;
   const pintarPantalla = () => {
     const antes = { dep: !o.dep && $('#k-rel') ? valorSel('k-rel') : '', cod: $('#k-rcod') ? $('#k-rcod').value : '', mot: $('#k-mot') ? $('#k-mot').value : '' };
-    abrirPanel(`<h2>${esc(o.titulo)}</h2>${o.intro ? `<p>${o.intro}</p>` : ''}
+    abrirPanel(`<h2>${esc(o.titulo)}</h2>${o.intro ? `<p>${o.intro}</p>` : ''}${o.detalle || ''}
       ${o.dep ? `<p>Recibe: <b>${esc(o.dep.nombre)}</b></p>` : `<div class="campo"><span>¿Quién recibe el turno?</span>${selector('k-rel', { titulo: 'Dependiente que recibe', opciones: o.deps.map(d => d.id), etiquetas: Object.fromEntries(o.deps.map(d => [d.id, d.nombre])), vacio: 'Elige tu nombre…' })}</div>`}
-      <label>Efectivo que hay en la caja (cuéntalo tú)<input id="k-rcon" inputmode="decimal" autocomplete="off" placeholder="0"${bloqueado ? ' readonly' : ''} value="${esc($('#k-rcon') ? $('#k-rcon').value : '')}"></label>
+      <label>Efectivo que hay en la caja (cuéntalo tú)<input id="k-rcon" inputmode="decimal" autocomplete="off" placeholder="0" value="${esc($('#k-rcon') ? $('#k-rcon').value : '')}"></label>
       ${o.dep ? '' : '<label>Tu código (6 números)<input id="k-rcod" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></label>'}
       <div id="k-dif"></div>
       ${pedirMotivo ? `<label>${rechazo ? 'Motivo del rechazo' : 'Motivo'}<textarea id="k-mot" rows="3" placeholder="Explica qué pasa"></textarea></label>` : ''}
@@ -593,7 +680,7 @@ function pantallaRecibir(o) {
   };
   let contado = null;
   const mostrarDif = () => {
-    $('#k-dif').innerHTML = `<div class="alerta-dif">No coincide: quien salía declaró <b>${fmtPrecio(o.declarado)}</b> y tú contaste <b>${fmtPrecio(contado)}</b> (${esc(dif(contado - o.declarado))}). Escribe el motivo para recibir el turno de todas formas; quedará en disputa para el administrador.</div>`;
+    $('#k-dif').innerHTML = `<div class="alerta-dif">No coincide: quien salía declaró <b>${fmtPrecio(o.declarado)}</b> y tú cuentas <b>${fmtPrecio(contado)}</b> (${esc(dif(contado - o.declarado))}). Si lo recibes así, escribe el motivo: quedará en disputa para el administrador.</div>`;
   };
   const continuar = async () => {
     const msg = t => { $('#k-msg').textContent = t; };
@@ -636,6 +723,18 @@ async function entrarSesion(dep, t) {
   await recargar();
 }
 
+function difsDelTurno(t) {
+  const { todas } = calcularCuadre(t);
+  return Object.entries(estado.conteos).map(([id, real]) => {
+    const x = todas.find(r => r.p.id === id);
+    return x && real !== x.cie ? { productoId: id, nombre: x.p.nombre, esperado: x.cie, real } : null;
+  }).filter(Boolean);
+}
+const textoDif = d => { const p = estado.productos.find(x => x.id === d.productoId); const f = n => p ? cantTexto(p, n) : n + ' u'; return `debía haber ${f(d.esperado)} · hay ${f(d.real)} (${d.real < d.esperado ? 'faltan' : 'sobran'} ${f(Math.abs(d.real - d.esperado))})`; };
+const detalleHTML = (contado, difs) => `<div class="tarjeta sin-clic"><b>Lo que declaró quien sale</b>
+  <div class="resumen-caja"><span>Efectivo en caja</span><b>${fmtPrecio(contado)}</b></div>
+  ${difs.length ? `<p class="nota">Diferencias que anotó en productos:</p><ul class="lista-simple">${difs.map(d => `<li><b>${esc(d.nombre)}</b><small>${esc(textoDif(d))}</small></li>`).join('')}</ul>` : '<p class="nota">No anotó diferencias en productos.</p>'}</div>`;
+
 function abrirCierre() {
   const t = estado.turno;
   if (!t || !estado.sesion) return;
@@ -643,29 +742,37 @@ function abrirCierre() {
   const esperado = (t.fondo || 0) + resumenVentas(vs).efectivo;
   const yo = { id: estado.sesion.dependienteId, nombre: estado.sesion.nombre };
   const paso1 = () => {
+    const difs = difsDelTurno(t);
     abrirPanel(`<h2>Cerrar turno</h2>
-      <p>Cuenta todo el efectivo que hay en la caja y escríbelo. <b>Primero cuenta; después el sistema te dice si cuadra.</b></p>
-      <label>Efectivo contado<input id="k-con" inputmode="decimal" autocomplete="off" placeholder="0"></label>
+      <div class="resumen-caja">
+        <span>Para vueltos (dejado por el turno anterior)</span><b>${fmtPrecio(t.fondo || 0)}</b>
+        <span>Ventas en efectivo</span><b>${fmtPrecio(resumenVentas(vs).efectivo)}</b>
+        <span><b>Debería haber en caja</b></span><b>${fmtPrecio(esperado)}</b>
+      </div>
+      <label>Efectivo que hay en la caja (cuéntalo)<input id="k-con" inputmode="decimal" autocomplete="off" placeholder="0"></label>
+      <div id="k-vivo"></div>
+      ${difs.length ? `<p class="nota">Diferencias que anotaste en productos:</p><ul class="lista-simple">${difs.map(d => `<li><b>${esc(d.nombre)}</b><small>${esc(textoDif(d))}</small></li>`).join('')}</ul>` : '<p class="nota">No anotaste diferencias en productos. Si el estante no coincide con el Cuadre, cancela y toca el producto para anotarlo.</p>'}
       <p class="nota" id="k-msg"></p>
       <button class="primario grande" id="k-sig" type="button">Continuar</button>
       <button class="sec grande" id="k-no" type="button" style="margin-top:10px">Cancelar</button>`);
     $('#k-no').onclick = cerrarPanel;
+    $('#k-con').oninput = () => { const c = aCentavos($('#k-con').value); $('#k-vivo').innerHTML = c == null ? '' : `<div class="${c === esperado ? 'ok-dif' : 'alerta-dif'}"><b>${esc(dif(c - esperado))}</b></div>`; };
     $('#k-sig').onclick = () => {
       const c = aCentavos($('#k-con').value);
-      if (c == null) return $('#k-msg').textContent = 'Escribe cuánto efectivo contaste (0 si no hay).';
+      if (c == null) return $('#k-msg').textContent = 'Escribe cuánto efectivo hay (0 si no hay).';
       paso2(c);
     };
   };
   const paso2 = contado => {
     abrirPanel(`<h2>Arqueo de caja</h2>
       <div class="resumen-caja">
-        <span>Efectivo al empezar</span><b>${fmtPrecio(t.fondo || 0)}</b>
+        <span>Para vueltos (turno anterior)</span><b>${fmtPrecio(t.fondo || 0)}</b>
         <span>Ventas en efectivo</span><b>${fmtPrecio(resumenVentas(vs).efectivo)}</b>
         <span><b>Debería haber</b></span><b>${fmtPrecio(esperado)}</b>
-        <span><b>Contaste</b></span><b>${fmtPrecio(contado)}</b>
+        <span><b>Hay en caja</b></span><b>${fmtPrecio(contado)}</b>
       </div>
       <div class="${contado === esperado ? 'ok-dif' : 'alerta-dif'}"><b>${esc(dif(contado - esperado))}</b></div>
-      <p>Para cerrar firmas con tu código. Esta cuenta no se puede cambiar después.</p>
+      <p>Para cerrar firmas con tu código. Lo anotado no se puede cambiar después.</p>
       <label>Tu código (6 números)<input id="k-cod" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></label>
       <p class="nota" id="k-msg"></p>
       <button class="primario grande" id="k-rel" type="button">Firmar y entregar a otro dependiente</button>
@@ -673,6 +780,11 @@ function abrirCierre() {
       <button class="sec grande" id="k-no" type="button" style="margin-top:10px">Cancelar</button>`);
     soloNumeros($('#k-cod'));
     $('#k-no').onclick = cerrarPanel;
+    const datos = () => {
+      const c = calcularCuadre(t);
+      return { tabla: c.todas.filter(r => r.ini || r.ent || r.sal || r.cie).map(r => ({ productoId: r.p.id, nombre: r.p.nombre, inicio: r.ini, entrada: r.ent, salidas: r.sal, cierre: r.cie, saldo: r.saldo })), diferencias: difsDelTurno(t) };
+    };
+    const limpiarConteos = async () => { estado.conteos = {}; await DB.guardarConfig('conteos', null); };
     const firmar = async () => {
       const dep = estado.dependientes.find(d => d.id === yo.id);
       const v = await verificarCodigo(dep, $('#k-cod').value);
@@ -682,7 +794,8 @@ function abrirCierre() {
     $('#k-sin').onclick = async () => {
       if (!(await firmar())) return;
       try {
-        await DB.cerrarTurno({ turnoId: t.id, saliente: yo, contadoSaliente: contado, estado: 'pendiente' });
+        await DB.cerrarTurno({ turnoId: t.id, saliente: yo, contadoSaliente: contado, estado: 'pendiente', ...datos() });
+        await limpiarConteos();
         cerrarPanel();
         await recargar();
         salir();
@@ -694,15 +807,16 @@ function abrirCierre() {
       const otros = estado.dependientes.filter(d => d.activo && d.id !== yo.id);
       const deps = otros.length ? otros : estado.dependientes.filter(d => d.activo);
       pantallaRecibir({
-        titulo: 'Recibir el turno', declarado: contado, deps,
-        intro: `${esc(yo.nombre)} ya firmó. Ahora quien recibe cuenta la caja y firma con su código.`,
+        titulo: 'Recibir el turno', declarado: contado, deps, detalle: detalleHTML(contado, difsDelTurno(t)),
+        intro: `${esc(yo.nombre)} ya firmó. Ahora quien recibe revisa, cuenta la caja y firma con su código.`,
         alCancelar: () => {},
         alFinal: async (relevo, est, motivo, depR) => {
-          const r = await DB.cerrarTurno({ turnoId: t.id, saliente: yo, contadoSaliente: contado, relevo, estado: est, motivo });
+          const r = await DB.cerrarTurno({ turnoId: t.id, saliente: yo, contadoSaliente: contado, relevo, estado: est, motivo, ...datos() });
+          await limpiarConteos();
           cerrarPanel();
           await entrarSesion(depR, r.turno);
           estado.pestana = 'turno'; pintar();
-          aviso(est === 'ok' ? 'Turno recibido. La caja cuadra.' : 'Turno recibido, pero queda en disputa para el administrador.');
+          aviso(est === 'ok' ? 'Turno recibido.' : 'Turno recibido, pero queda en disputa para el administrador.');
         }
       });
     };
@@ -851,7 +965,8 @@ async function iniciarSesion(dep) {
       titulo: 'Recibir turno sin firma', dep, declarado: null, sinSaliente: true,
       intro: `${esc(t.dependiente)} no cerró su turno. Cuenta la caja y explica por qué lo recibes tú.`,
       alFinal: async (relevo, est, motivo) => {
-        const r = await DB.cerrarTurno({ turnoId: t.id, relevo, estado: 'sin_firma_saliente', motivo });
+        const c0 = calcularCuadre(t);
+        const r = await DB.cerrarTurno({ turnoId: t.id, relevo, estado: 'sin_firma_saliente', motivo, tabla: c0.todas.filter(x => x.ini || x.ent || x.sal || x.cie).map(x => ({ productoId: x.p.id, nombre: x.p.nombre, inicio: x.ini, entrada: x.ent, salidas: x.sal, cierre: x.cie, saldo: x.saldo })), diferencias: [] });
         cerrarPanel();
         await entrarSesion(dep, r.turno);
       }
@@ -863,8 +978,8 @@ async function iniciarSesion(dep) {
   if (pend) {
     // el turno anterior quedó pendiente: hay que recibirlo antes de empezar
     return pantallaRecibir({
-      titulo: 'Recibir el turno anterior', dep, declarado: pend.contadoSaliente,
-      intro: `${esc(pend.saliente.nombre)} cerró su turno el ${esc(fechaHora(pend.fin))} y está esperando que alguien lo reciba. Cuenta la caja primero.`,
+      titulo: 'Recibir el turno anterior', dep, declarado: pend.contadoSaliente, detalle: detalleHTML(pend.contadoSaliente, pend.diferencias || []),
+      intro: `${esc(pend.saliente.nombre)} cerró su turno el ${esc(fechaHora(pend.fin))} y está esperando que alguien lo reciba. Revisa lo que declaró y cuenta la caja.`,
       alCancelar: () => {},
       alFinal: async (relevo, est, motivo) => {
         const r = await DB.recibirPendiente({ cierreId: pend.id, relevo, motivo, rechaza: est === 'disputa' && relevo.contado === pend.contadoSaliente });

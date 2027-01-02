@@ -4,7 +4,7 @@
    Importante: todo se pide saltándose la copia temporal del navegador (cache 'reload' / 'no-cache'),
    porque GitHub Pages deja guardadas las copias 10 minutos y así se instalaban archivos viejos. */
 
-const CACHE = 'cafeteria-dep-v9';
+const CACHE = 'cafeteria-dep-v10';
 const ARCHIVOS = ['./', './index.html', './app.js', './db.js', './voz.js', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', e => {

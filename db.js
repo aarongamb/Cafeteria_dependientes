@@ -5,10 +5,11 @@
    - config        { clave, valor }   establecimiento, versionCatalogo, catalogoFecha, intentos…
    - productos     { id, nombre, categoria, formatos:[{nombre, unidades, precio|null}] }   precio en centavos
    - dependientes  { id, nombre, activo, salt, hash, iter }   (el código nunca se guarda en claro)
-   - envios        { id, fecha, productoId, formato, cantidad, unidadesPor, unidades }   lo que mandó el administrador
+   - envios        { id, fecha, importado (cuándo llegó a esta tablet), productoId, formato, cantidad, unidadesPor, unidades }   lo que mandó el administrador
    - ventas        { id, turnoId, fecha, dependienteId, dependiente, lineas, total, metodo, recibido?, vuelto? }
    - turnos        { id, dependienteId, dependiente, inicio, fin?, estado, fondo, cierreAnteriorId? }
-  - cierres       { id, turnoId, saliente, inicio, fin, fondo, ventas[], totales, esperado, contadoSaliente, diferencia, relevo, estado, enviado }
+  - cierres       { id, turnoId, saliente, inicio, fin, fondo, ventas[], totales, esperado, contadoSaliente, diferencia, relevo, estado, enviado,
+                    tabla[] (inicio/entrada/salidas/cierre/saldo por producto), diferencias[] (lo que el dependiente anotó que no coincide) }
                   la bandeja que se pasa al administrador; las ventas siguen guardadas también (el stock las necesita)
 
    El stock NUNCA se guarda: siempre se calcula (envíos − ventas). Así importar dos veces el mismo
@@ -116,7 +117,7 @@ const DB = (() => {
     let nuevos = 0;
     for (const e of c.envios) {
       if (ya.has(e.id)) continue;
-      tx.objectStore('envios').put({ id: e.id, fecha: e.fecha, productoId: e.productoId, formato: e.formato, cantidad: e.cantidad, unidadesPor: e.unidadesPor, unidades: e.unidades });
+      tx.objectStore('envios').put({ id: e.id, importado: Date.now(), fecha: e.fecha, productoId: e.productoId, formato: e.formato, cantidad: e.cantidad, unidadesPor: e.unidadesPor, unidades: e.unidades });
       nuevos++;
     }
     tx.objectStore('config').put({ clave: 'establecimiento', valor: c.establecimiento || 'Cafetería' });
@@ -196,7 +197,10 @@ const DB = (() => {
   const entero = x => Number.isInteger(x) && x >= 0;
 
   /* Cierra el turno y, si hay quien recibe, abre el suyo con la caja que contó. Todo en una sola operación. */
-  async function cerrarTurno({ turnoId, saliente, contadoSaliente, relevo, estado, motivo }) {
+  const limpiarTabla = (tabla = []) => tabla.filter(r => r && r.productoId).map(r => ({ productoId: String(r.productoId), nombre: String(r.nombre || ''), inicio: Math.trunc(r.inicio) || 0, entrada: Math.trunc(r.entrada) || 0, salidas: Math.trunc(r.salidas) || 0, cierre: Math.trunc(r.cierre) || 0, saldo: Math.trunc(r.saldo) || 0 }));
+  const limpiarDif = (dif = []) => dif.filter(r => r && r.productoId && Number.isInteger(r.real) && r.real >= 0).map(r => ({ productoId: String(r.productoId), nombre: String(r.nombre || ''), esperado: Math.trunc(r.esperado) || 0, real: r.real, delta: r.real - (Math.trunc(r.esperado) || 0) })).filter(r => r.delta !== 0);
+
+  async function cerrarTurno({ turnoId, saliente, contadoSaliente, relevo, estado, motivo, tabla, diferencias }) {
     if (!['pendiente', 'ok', 'disputa', 'sin_firma_saliente'].includes(estado)) throw new Error('Estado de cierre no válido.');
     if (estado !== 'sin_firma_saliente' && !entero(contadoSaliente)) throw new Error('Falta contar el efectivo de la caja.');
     if (estado !== 'pendiente' && (!relevo || !entero(relevo.contado))) throw new Error('Quien recibe debe contar el efectivo.');
@@ -218,7 +222,8 @@ const DB = (() => {
       contadoSaliente: estado === 'sin_firma_saliente' ? null : contadoSaliente,
       diferencia: estado === 'sin_firma_saliente' ? null : contadoSaliente - esperado,
       relevo: relevo ? { id: relevo.id, nombre: relevo.nombre, fecha: ahora, contado: relevo.contado, diferencia: estado === 'sin_firma_saliente' ? relevo.contado - esperado : relevo.contado - contadoSaliente, mismaPersona: relevo.id === t.dependienteId } : null,
-      estado, motivo: String(motivo || '').trim() || null, enviado: false
+      estado, motivo: String(motivo || '').trim() || null, enviado: false,
+      tabla: limpiarTabla(tabla), diferencias: limpiarDif(diferencias)
     };
     t.estado = 'cerrado'; t.fin = ahora; t.cierreId = cierre.id;
     tx.objectStore('turnos').put(t);
