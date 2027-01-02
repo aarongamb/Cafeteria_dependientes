@@ -17,7 +17,7 @@ const hora = t => new Date(t).toLocaleTimeString('es', { hour: '2-digit', minute
 
 const estado = {
   establecimiento: 'Cafetería', version: 0, catalogoFecha: 0,
-  productos: [], dependientes: [], envios: [], ventas: [], voz: { texto: '', lineas: [] }, modo: 'anotar', apodos: {}, guardado: null, desdeVoz: false,
+  productos: [], dependientes: [], envios: [], ventas: [], cierres: [], voz: { texto: '', lineas: [] }, modo: 'anotar', apodos: {}, guardado: null, desdeVoz: false,
   sesion: null,           // { dependienteId, nombre, turnoId }
   turno: null,
   carrito: [],
@@ -123,12 +123,12 @@ async function codigoCorrecto(dep, codigo) {
 /* ---------- datos y stock ---------- */
 
 async function recargar() {
-  const [productos, dependientes, envios, ventas, establecimiento, version, catalogoFecha, turno] = await Promise.all([
-    DB.listar('productos'), DB.listar('dependientes'), DB.listar('envios'), DB.listar('ventas'),
+  const [productos, dependientes, envios, ventas, cierres, establecimiento, version, catalogoFecha, turno] = await Promise.all([
+    DB.listar('productos'), DB.listar('dependientes'), DB.listar('envios'), DB.listar('ventas'), DB.listar('cierres'),
     DB.leerConfig('establecimiento', 'Cafetería'), DB.leerConfig('versionCatalogo', 0), DB.leerConfig('catalogoFecha', 0),
     DB.turnoAbierto()
   ]);
-  Object.assign(estado, { productos, dependientes, envios, ventas, establecimiento, version, catalogoFecha, turno });
+  Object.assign(estado, { productos, dependientes, envios, ventas, cierres, establecimiento, version, catalogoFecha, turno });
   pintar();
 }
 
@@ -159,7 +159,8 @@ const vendibles = p => p.formatos.filter(f => f.precio != null).sort((a, b) => b
 /* ---------- pantallas ---------- */
 
 function pintarMenu() {
-  $('#menu').innerHTML = MENU.map(([id, t]) => `<button data-p="${id}" class="${estado.pestana === id ? 'activa' : ''}">${t}</button>`).join('');
+  const porEnviar = estado.cierres.filter(c => !c.enviado && c.estado !== 'pendiente').length;
+  $('#menu').innerHTML = MENU.map(([id, t]) => `<button data-p="${id}" class="${estado.pestana === id ? 'activa' : ''}">${t}${id === 'mas' && porEnviar ? ' <span class="punto">●</span>' : ''}</button>`).join('');
   $$('#menu button').forEach(b => { b.onclick = () => { estado.pestana = b.dataset.p; cerrarPanel(); pintar(); window.scrollTo(0, 0); }; });
 }
 
@@ -538,24 +539,217 @@ function vistaTurno() {
     <div class="tarjeta">
       <p>Abierto por <b>${esc(t.dependiente)}</b> a las ${esc(hora(t.inicio))}</p>
       <div class="resumen-caja">
+        <span>Efectivo al empezar</span><b>${fmtPrecio(t.fondo || 0)}</b>
         <span>Ventas</span><b>${r.n}</b>
         <span>Efectivo</span><b>${fmtPrecio(r.efectivo)}</b>
         <span>Transferencia</span><b>${fmtPrecio(r.transferencia)}</b>
-        <span><b>Total</b></span><b>${fmtPrecio(r.total)}</b>
+        <span><b>Total vendido</b></span><b>${fmtPrecio(r.total)}</b>
       </div>
     </div>
+    <button class="primario grande" id="t-cerrar" type="button">Cerrar turno / cambio de turno</button>
     <h3>Ventas del turno</h3>
     ${vs.length ? `<ul class="lista-simple">${vs.slice(0, 100).map(v => `<li><b>${fmtPrecio(v.total)}</b> · ${esc(v.metodo)} · ${esc(hora(v.fecha))}<small>${v.lineas.map(l => `${l.cantidad} ${esc(nombreTipo(l.formato, l.cantidad !== 1))} ${esc(l.nombre)}`).join(', ')}</small></li>`).join('')}</ul>` : '<p class="vacio">Todavía no hay ventas.</p>'}`;
+  $('#t-cerrar').onclick = abrirCierre;
 }
 
-/* ----- más ----- */
+/* ---------- cierre y cambio de turno ---------- */
 
+async function verificarCodigo(dep, cod) {
+  const intentos = await DB.leerConfig('intentos', { fallos: 0, hasta: 0 });
+  if (intentos.hasta > Date.now()) return { ok: false, msg: `Demasiados intentos. Espera ${Math.ceil((intentos.hasta - Date.now()) / 1000)} s.` };
+  if (await codigoCorrecto(dep, cod)) { await DB.guardarConfig('intentos', { fallos: 0, hasta: 0 }); return { ok: true }; }
+  intentos.fallos++;
+  if (intentos.fallos >= MAX_FALLOS) intentos.hasta = Date.now() + Math.min(30 * 2 ** (intentos.fallos - MAX_FALLOS), 600) * 1000;
+  await DB.guardarConfig('intentos', intentos);
+  return { ok: false, msg: intentos.hasta > Date.now() ? `Código incorrecto. Espera ${Math.ceil((intentos.hasta - Date.now()) / 1000)} s.` : `Código incorrecto. Te quedan ${MAX_FALLOS - intentos.fallos} intento${MAX_FALLOS - intentos.fallos === 1 ? '' : 's'}.` };
+}
+
+const soloNumeros = el => { el.oninput = () => { el.value = el.value.replace(/\D/g, '').slice(0, 6); }; };
+const dif = d => d === 0 ? 'Cuadra' : d > 0 ? `Sobran ${fmtPrecio(d)}` : `Faltan ${fmtPrecio(-d)}`;
+
+/* Pantalla de quien recibe el turno. Cuenta primero (a ciegas) y solo después ve lo que declaró quien salía.
+   opciones: { titulo, intro, declarado (centavos|null), dep (ya verificado) | deps (lista para elegir), sinSaliente, alFinal(relevo, estado, motivo) } */
+function pantallaRecibir(o) {
+  let bloqueado = false, rechazo = false, pedirMotivo = !!o.sinSaliente;
+  const pintarPantalla = () => {
+    const antes = { dep: !o.dep && $('#k-rel') ? valorSel('k-rel') : '', cod: $('#k-rcod') ? $('#k-rcod').value : '', mot: $('#k-mot') ? $('#k-mot').value : '' };
+    abrirPanel(`<h2>${esc(o.titulo)}</h2>${o.intro ? `<p>${o.intro}</p>` : ''}
+      ${o.dep ? `<p>Recibe: <b>${esc(o.dep.nombre)}</b></p>` : `<div class="campo"><span>¿Quién recibe el turno?</span>${selector('k-rel', { titulo: 'Dependiente que recibe', opciones: o.deps.map(d => d.id), etiquetas: Object.fromEntries(o.deps.map(d => [d.id, d.nombre])), vacio: 'Elige tu nombre…' })}</div>`}
+      <label>Efectivo que hay en la caja (cuéntalo tú)<input id="k-rcon" inputmode="decimal" autocomplete="off" placeholder="0"${bloqueado ? ' readonly' : ''} value="${esc($('#k-rcon') ? $('#k-rcon').value : '')}"></label>
+      ${o.dep ? '' : '<label>Tu código (6 números)<input id="k-rcod" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></label>'}
+      <div id="k-dif"></div>
+      ${pedirMotivo ? `<label>${rechazo ? 'Motivo del rechazo' : 'Motivo'}<textarea id="k-mot" rows="3" placeholder="Explica qué pasa"></textarea></label>` : ''}
+      <p class="nota" id="k-msg"></p>
+      <button class="primario grande" id="k-ok" type="button">${rechazo ? 'Confirmar rechazo' : bloqueado ? 'Recibir con diferencia (en disputa)' : 'Recibir el turno'}</button>
+      ${rechazo || o.sinSaliente ? '' : '<button class="sec grande" id="k-rech" type="button" style="margin-top:10px">Rechazar con motivo</button>'}
+      <button class="sec grande" id="k-no" type="button" style="margin-top:10px">Cancelar</button>`);
+    if (!o.dep) { enlazarSelectores($('#panel')); soloNumeros($('#k-rcod')); if (antes.dep) ponerSel('k-rel', antes.dep); $('#k-rcod').value = antes.cod; }
+    if ($('#k-mot')) $('#k-mot').value = antes.mot;
+    $('#k-no').onclick = () => { cerrarPanel(); if (o.alCancelar) o.alCancelar(); };
+    if ($('#k-rech')) $('#k-rech').onclick = () => { rechazo = true; pedirMotivo = true; pintarPantalla(); };
+    $('#k-ok').onclick = continuar;
+    if (bloqueado) mostrarDif();
+  };
+  let contado = null;
+  const mostrarDif = () => {
+    $('#k-dif').innerHTML = `<div class="alerta-dif">No coincide: quien salía declaró <b>${fmtPrecio(o.declarado)}</b> y tú contaste <b>${fmtPrecio(contado)}</b> (${esc(dif(contado - o.declarado))}). Escribe el motivo para recibir el turno de todas formas; quedará en disputa para el administrador.</div>`;
+  };
+  const continuar = async () => {
+    const msg = t => { $('#k-msg').textContent = t; };
+    const dep = o.dep || estado.dependientes.find(d => d.id === valorSel('k-rel'));
+    if (!dep) return msg('Elige quién recibe el turno.');
+    contado = aCentavos($('#k-rcon').value);
+    if (contado == null) return msg('Escribe cuánto efectivo contaste (0 si no hay).');
+    if (!o.dep) {
+      const v = await verificarCodigo(dep, $('#k-rcod').value);
+      if (!v.ok) { $('#k-rcod').value = ''; return msg(v.msg); }
+    }
+    const motivo = $('#k-mot') ? $('#k-mot').value.trim() : '';
+    let estadoCierre = 'ok';
+    if (o.sinSaliente) estadoCierre = 'sin_firma_saliente';
+    else if (rechazo) estadoCierre = 'disputa';
+    else if (o.declarado != null && contado !== o.declarado) estadoCierre = 'disputa';
+    if (estadoCierre !== 'ok' && !motivo) {
+      if (!pedirMotivo) { pedirMotivo = true; bloqueado = estadoCierre === 'disputa' && !rechazo; pintarPantalla(); if (bloqueado) mostrarDif(); if ($('#k-mot')) $('#k-mot').focus(); return; }
+      return msg('Escribe el motivo.');
+    }
+    $('#k-ok').disabled = true;
+    try {
+      await o.alFinal({ id: dep.id, nombre: dep.nombre, contado }, estadoCierre, motivo, dep);
+    } catch (e) {
+      $('#k-ok').disabled = false;
+      msg(e.message || 'No se pudo recibir el turno.');
+    }
+  };
+  pintarPantalla();
+}
+
+async function entrarSesion(dep, t) {
+  estado.sesion = { dependienteId: dep.id, nombre: dep.nombre, turnoId: t.id };
+  estado.carrito = []; estado.guardado = null; estado.desdeVoz = false;
+  estado.pestana = 'vender';
+  estado.busqueda = '';
+  estado.modo = await DB.leerConfig('modo_' + dep.id, 'anotar');
+  estado.apodos = await DB.leerConfig('apodos', {});
+  estado.voz = { texto: '', lineas: [] };
+  await recargar();
+}
+
+function abrirCierre() {
+  const t = estado.turno;
+  if (!t || !estado.sesion) return;
+  const vs = estado.ventas.filter(v => v.turnoId === t.id);
+  const esperado = (t.fondo || 0) + resumenVentas(vs).efectivo;
+  const yo = { id: estado.sesion.dependienteId, nombre: estado.sesion.nombre };
+  const paso1 = () => {
+    abrirPanel(`<h2>Cerrar turno</h2>
+      <p>Cuenta todo el efectivo que hay en la caja y escríbelo. <b>Primero cuenta; después el sistema te dice si cuadra.</b></p>
+      <label>Efectivo contado<input id="k-con" inputmode="decimal" autocomplete="off" placeholder="0"></label>
+      <p class="nota" id="k-msg"></p>
+      <button class="primario grande" id="k-sig" type="button">Continuar</button>
+      <button class="sec grande" id="k-no" type="button" style="margin-top:10px">Cancelar</button>`);
+    $('#k-no').onclick = cerrarPanel;
+    $('#k-sig').onclick = () => {
+      const c = aCentavos($('#k-con').value);
+      if (c == null) return $('#k-msg').textContent = 'Escribe cuánto efectivo contaste (0 si no hay).';
+      paso2(c);
+    };
+  };
+  const paso2 = contado => {
+    abrirPanel(`<h2>Arqueo de caja</h2>
+      <div class="resumen-caja">
+        <span>Efectivo al empezar</span><b>${fmtPrecio(t.fondo || 0)}</b>
+        <span>Ventas en efectivo</span><b>${fmtPrecio(resumenVentas(vs).efectivo)}</b>
+        <span><b>Debería haber</b></span><b>${fmtPrecio(esperado)}</b>
+        <span><b>Contaste</b></span><b>${fmtPrecio(contado)}</b>
+      </div>
+      <div class="${contado === esperado ? 'ok-dif' : 'alerta-dif'}"><b>${esc(dif(contado - esperado))}</b></div>
+      <p>Para cerrar firmas con tu código. Esta cuenta no se puede cambiar después.</p>
+      <label>Tu código (6 números)<input id="k-cod" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></label>
+      <p class="nota" id="k-msg"></p>
+      <button class="primario grande" id="k-rel" type="button">Firmar y entregar a otro dependiente</button>
+      <button class="sec grande" id="k-sin" type="button" style="margin-top:10px">Firmar y cerrar sin relevo (último turno)</button>
+      <button class="sec grande" id="k-no" type="button" style="margin-top:10px">Cancelar</button>`);
+    soloNumeros($('#k-cod'));
+    $('#k-no').onclick = cerrarPanel;
+    const firmar = async () => {
+      const dep = estado.dependientes.find(d => d.id === yo.id);
+      const v = await verificarCodigo(dep, $('#k-cod').value);
+      if (!v.ok) { $('#k-cod').value = ''; $('#k-msg').textContent = v.msg; return false; }
+      return true;
+    };
+    $('#k-sin').onclick = async () => {
+      if (!(await firmar())) return;
+      try {
+        await DB.cerrarTurno({ turnoId: t.id, saliente: yo, contadoSaliente: contado, estado: 'pendiente' });
+        cerrarPanel();
+        await recargar();
+        salir();
+        aviso('Turno cerrado. Queda pendiente de que lo reciba el próximo dependiente.');
+      } catch (e) { $('#k-msg').textContent = e.message; }
+    };
+    $('#k-rel').onclick = async () => {
+      if (!(await firmar())) return;
+      const otros = estado.dependientes.filter(d => d.activo && d.id !== yo.id);
+      const deps = otros.length ? otros : estado.dependientes.filter(d => d.activo);
+      pantallaRecibir({
+        titulo: 'Recibir el turno', declarado: contado, deps,
+        intro: `${esc(yo.nombre)} ya firmó. Ahora quien recibe cuenta la caja y firma con su código.`,
+        alCancelar: () => {},
+        alFinal: async (relevo, est, motivo, depR) => {
+          const r = await DB.cerrarTurno({ turnoId: t.id, saliente: yo, contadoSaliente: contado, relevo, estado: est, motivo });
+          cerrarPanel();
+          await entrarSesion(depR, r.turno);
+          estado.pestana = 'turno'; pintar();
+          aviso(est === 'ok' ? 'Turno recibido. La caja cuadra.' : 'Turno recibido, pero queda en disputa para el administrador.');
+        }
+      });
+    };
+  };
+  paso1();
+}
+
+/* ---------- bandeja de cierres para el administrador ---------- */
+
+const ETIQUETA_CIERRE = { ok: '✔ cuadra', disputa: '⚠ en disputa', sin_firma_saliente: '⚠ sin firma de quien salía', pendiente: '⏳ esperando a quien recibe' };
+
+function pintarBandeja() {
+  const todos = estado.cierres.filter(c => !c.enviado).sort((x, y) => y.fin - x.fin);
+  const listos = todos.filter(c => c.estado !== 'pendiente');
+  $('#m-cierres').innerHTML = `<h3>Cierres de turno para el administrador</h3>
+    ${todos.length ? `<ul class="lista-simple">${todos.map(c => `<li><b>${esc(c.saliente.nombre)}</b> · ${esc(fechaHora(c.fin))} · total ${fmtPrecio(c.totales.total)}<small>${esc(ETIQUETA_CIERRE[c.estado])}${c.motivo ? ' · ' + esc(c.motivo) : ''}</small></li>`).join('')}</ul>` : '<p class="vacio">No hay cierres por enviar.</p>'}
+    ${listos.length ? `<div class="botones-sync">
+      <button class="primario grande" id="c-gen" type="button">Generar archivo de cierres (${listos.length})</button></div><div id="c-arch"></div>` : ''}`;
+  if (!listos.length) return;
+  $('#c-gen').onclick = async () => {
+    const obj = await DB.archivoCierres(estado.establecimiento, estado.version);
+    const texto = JSON.stringify(obj);
+    const nombre = `cierres-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.json`;
+    $('#c-arch').innerHTML = `<p class="nota">Pásale este archivo al administrador (Bluetooth o WhatsApp). Cuando ya lo tenga, toca “Ya lo pasé”.</p>
+      <button class="sec grande" id="c-desc" type="button">Descargar archivo</button>
+      <button class="sec grande" id="c-comp" type="button" style="margin-top:8px">Compartir</button>
+      <button class="sec grande" id="c-cop" type="button" style="margin-top:8px">Copiar texto</button>
+      <button class="primario grande" id="c-hecho" type="button" style="margin-top:14px">Ya lo pasé: limpiar la bandeja</button>`;
+    const archivo = () => new File([texto], nombre, { type: 'application/json' });
+    $('#c-desc').onclick = () => { const u = URL.createObjectURL(new Blob([texto], { type: 'application/json' })); const l = document.createElement('a'); l.href = u; l.download = nombre; l.click(); setTimeout(() => URL.revokeObjectURL(u), 4000); };
+    $('#c-comp').onclick = async () => { try { if (navigator.canShare && navigator.canShare({ files: [archivo()] })) await navigator.share({ files: [archivo()], title: nombre }); else await navigator.share({ title: nombre, text: texto }); } catch (e) { if (e.name !== 'AbortError') aviso('Este teléfono no permite compartir desde aquí. Usa Descargar o Copiar.', true); } };
+    $('#c-cop').onclick = async () => { try { await navigator.clipboard.writeText(texto); aviso('Texto copiado. Pégalo en un mensaje.'); } catch (e) { aviso('No se pudo copiar. Usa Descargar.', true); } };
+    $('#c-hecho').onclick = async () => {
+      if (!confirm('¿El administrador ya recibió el archivo? Se quitarán estos cierres de la bandeja.')) return;
+      await DB.marcarEnviados(obj.cierres.map(c => c.id));
+      aviso('Bandeja limpia.');
+      await recargar();
+    };
+  };
+}
 function vistaMas() {
   $('#vista').innerHTML = `<h2>Más</h2>
     <div class="tarjeta"><b>Catálogo</b><div class="stock">Versión ${estado.version} · ${estado.productos.length} productos · generado ${esc(estado.catalogoFecha ? fechaHora(estado.catalogoFecha) : '—')}</div></div>
+    <div id="m-cierres"></div>
     ${bloqueImportar('Actualizar catálogo')}
     <button class="sec grande" id="m-salir" style="margin-top:14px">Salir</button>`;
   enlazarImportar();
+  pintarBandeja();
   $('#m-salir').onclick = salir;
 }
 
@@ -634,34 +828,51 @@ async function pantallaInicio() {
     if (!id) return msg('Elige tu nombre.');
     const cod = $('#l-cod').value;
     const dep = estado.dependientes.find(d => d.id === id);
-    const intentos = await DB.leerConfig('intentos', { fallos: 0, hasta: 0 });
-    if (intentos.hasta > Date.now()) return msg(`Demasiados intentos. Espera ${Math.ceil((intentos.hasta - Date.now()) / 1000)} s.`);
-    if (await codigoCorrecto(dep, cod)) {
-      await DB.guardarConfig('intentos', { fallos: 0, hasta: 0 });
-      return iniciarSesion(dep);
-    }
-    intentos.fallos++;
-    if (intentos.fallos >= MAX_FALLOS) intentos.hasta = Date.now() + Math.min(30 * 2 ** (intentos.fallos - MAX_FALLOS), 600) * 1000;
-    await DB.guardarConfig('intentos', intentos);
+    const v = await verificarCodigo(dep, cod);
+    if (v.ok) return iniciarSesion(dep);
     $('#l-cod').value = '';
-    msg(intentos.hasta > Date.now() ? `Código incorrecto. Espera ${Math.ceil((intentos.hasta - Date.now()) / 1000)} s.` : `Código incorrecto. Te quedan ${MAX_FALLOS - intentos.fallos} intento${MAX_FALLOS - intentos.fallos === 1 ? '' : 's'}.`);
+    msg(v.msg);
   };
 }
 
 async function iniciarSesion(dep) {
-  let t = await DB.turnoAbierto();
+  const t = await DB.turnoAbierto();
   if (t && t.dependienteId !== dep.id) {
-    $('#l-msg').textContent = `Hay un turno abierto de ${t.dependiente}. El cambio de turno se hace con los dos códigos.`;
+    // otro dependiente dejó su turno abierto: lo normal es que él lo cierre y lo entregue; si ya no está, se puede recibir con constancia
+    abrirPanel(`<h2>Hay un turno abierto</h2>
+      <p>El turno de <b>${esc(t.dependiente)}</b> sigue abierto. Lo normal es que ${esc(t.dependiente)} lo cierre y te lo entregue desde su sesión, con los dos códigos.</p>
+      <p>Si ${esc(t.dependiente)} ya no está y no lo cerró, puedes recibirlo tú. Quedará anotado para el administrador.</p>
+      <button class="primario grande" id="k-sinsal" type="button">Recibir sin la firma de ${esc(t.dependiente)}</button>
+      <button class="sec grande" id="k-no" type="button" style="margin-top:10px">Cancelar</button>`);
+    $('#k-no').onclick = cerrarPanel;
+    $('#k-sinsal').onclick = () => pantallaRecibir({
+      titulo: 'Recibir turno sin firma', dep, declarado: null, sinSaliente: true,
+      intro: `${esc(t.dependiente)} no cerró su turno. Cuenta la caja y explica por qué lo recibes tú.`,
+      alFinal: async (relevo, est, motivo) => {
+        const r = await DB.cerrarTurno({ turnoId: t.id, relevo, estado: 'sin_firma_saliente', motivo });
+        cerrarPanel();
+        await entrarSesion(dep, r.turno);
+      }
+    });
     return;
   }
-  if (!t) t = await DB.abrirTurno({ dependienteId: dep.id, dependiente: dep.nombre, fondo: 0 });
-  estado.sesion = { dependienteId: dep.id, nombre: dep.nombre, turnoId: t.id };
-  estado.pestana = 'vender';
-  estado.busqueda = '';
-  estado.modo = await DB.leerConfig('modo_' + dep.id, 'anotar');
-  estado.apodos = await DB.leerConfig('apodos', {});
-  estado.voz = { texto: '', lineas: [] };
-  await recargar();
+  if (t) return entrarSesion(dep, t);
+  const pend = await DB.cierrePendiente();
+  if (pend) {
+    // el turno anterior quedó pendiente: hay que recibirlo antes de empezar
+    return pantallaRecibir({
+      titulo: 'Recibir el turno anterior', dep, declarado: pend.contadoSaliente,
+      intro: `${esc(pend.saliente.nombre)} cerró su turno el ${esc(fechaHora(pend.fin))} y está esperando que alguien lo reciba. Cuenta la caja primero.`,
+      alCancelar: () => {},
+      alFinal: async (relevo, est, motivo) => {
+        const r = await DB.recibirPendiente({ cierreId: pend.id, relevo, motivo, rechaza: est === 'disputa' && relevo.contado === pend.contadoSaliente });
+        cerrarPanel();
+        await entrarSesion(dep, r.turno);
+        estado.pestana = 'turno'; pintar();
+      }
+    });
+  }
+  return entrarSesion(dep, await DB.abrirTurno({ dependienteId: dep.id, dependiente: dep.nombre, fondo: 0 }));
 }
 
 function salir() {

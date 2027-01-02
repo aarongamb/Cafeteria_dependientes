@@ -7,15 +7,17 @@
    - dependientes  { id, nombre, activo, salt, hash, iter }   (el código nunca se guarda en claro)
    - envios        { id, fecha, productoId, formato, cantidad, unidadesPor, unidades }   lo que mandó el administrador
    - ventas        { id, turnoId, fecha, dependienteId, dependiente, lineas, total, metodo, recibido?, vuelto? }
-   - turnos        { id, dependienteId, dependiente, inicio, fin?, estado, … }
+   - turnos        { id, dependienteId, dependiente, inicio, fin?, estado, fondo, cierreAnteriorId? }
+  - cierres       { id, turnoId, saliente, inicio, fin, fondo, ventas[], totales, esperado, contadoSaliente, diferencia, relevo, estado, enviado }
+                  la bandeja que se pasa al administrador; las ventas siguen guardadas también (el stock las necesita)
 
    El stock NUNCA se guarda: siempre se calcula (envíos − ventas). Así importar dos veces el mismo
    archivo no puede duplicar nada. */
 
 const DB = (() => {
   const NOMBRE = 'cafeteria_dep';
-  const VERSION = 1;
-  const ALMACENES = ['config', 'productos', 'dependientes', 'envios', 'ventas', 'turnos'];
+  const VERSION = 2;
+  const ALMACENES = ['config', 'productos', 'dependientes', 'envios', 'ventas', 'turnos', 'cierres'];
   const FORMATO_ARCHIVO = 1;
 
   let _db = null;
@@ -35,6 +37,7 @@ const DB = (() => {
           v.createIndex('porTurno', 'turnoId');
         }
         if (!db.objectStoreNames.contains('turnos')) db.createObjectStore('turnos', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('cierres')) db.createObjectStore('cierres', { keyPath: 'id' });
       };
       rq.onsuccess = () => { _db = rq.result; _db.onversionchange = () => { _db.close(); _db = null; }; ok(_db); };
       rq.onerror = () => mal(rq.error);
@@ -177,10 +180,110 @@ const DB = (() => {
     return pedir(db.transaction('ventas').objectStore('ventas').index('porTurno').getAll(turnoId));
   };
 
+
+  /* ---------- cierre y cambio de turno ----------
+     Un cierre guarda TODO lo del turno (ventas con el precio del momento, totales, conteos de caja y firmas).
+     Los códigos nunca se guardan: la firma es solo el registro de que el código fue verificado en ese momento.
+     estados: 'pendiente' (firmó quien sale, falta quien recibe) · 'ok' (los dos firmaron y la caja cuadra)
+              'disputa' (quien recibe rechazó o contó distinto, con motivo) · 'sin_firma_saliente' (recibió otro porque quien salía no cerró) */
+
+  const sumaVentas = vs => {
+    const r = { n: vs.length, efectivo: 0, transferencia: 0, total: 0 };
+    vs.forEach(v => { r[v.metodo] += v.total; r.total += v.total; });
+    return r;
+  };
+
+  const entero = x => Number.isInteger(x) && x >= 0;
+
+  /* Cierra el turno y, si hay quien recibe, abre el suyo con la caja que contó. Todo en una sola operación. */
+  async function cerrarTurno({ turnoId, saliente, contadoSaliente, relevo, estado, motivo }) {
+    if (!['pendiente', 'ok', 'disputa', 'sin_firma_saliente'].includes(estado)) throw new Error('Estado de cierre no válido.');
+    if (estado !== 'sin_firma_saliente' && !entero(contadoSaliente)) throw new Error('Falta contar el efectivo de la caja.');
+    if (estado !== 'pendiente' && (!relevo || !entero(relevo.contado))) throw new Error('Quien recibe debe contar el efectivo.');
+    if ((estado === 'disputa' || estado === 'sin_firma_saliente') && !String(motivo || '').trim()) throw new Error('Escribe el motivo.');
+    const db = await abrir();
+    const tx = db.transaction(['turnos', 'ventas', 'cierres'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const t = await pedir(tx.objectStore('turnos').get(turnoId));
+    if (!t || t.estado !== 'abierto') { tx.abort(); throw new Error('El turno ya no está abierto.'); }
+    const vs = (await pedir(tx.objectStore('ventas').index('porTurno').getAll(turnoId))).sort((a, b) => a.fecha - b.fecha);
+    const totales = sumaVentas(vs);
+    const ahora = Date.now();
+    const esperado = (t.fondo || 0) + totales.efectivo;
+    const cierre = {
+      id: nuevoId(), turnoId, tipo: 'cierre', creado: ahora,
+      saliente: estado === 'sin_firma_saliente' ? { id: t.dependienteId, nombre: t.dependiente, firmo: false } : { id: saliente.id, nombre: saliente.nombre, firmo: true },
+      inicio: t.inicio, fin: ahora, fondo: t.fondo || 0, ventas: vs, totales, esperado,
+      contadoSaliente: estado === 'sin_firma_saliente' ? null : contadoSaliente,
+      diferencia: estado === 'sin_firma_saliente' ? null : contadoSaliente - esperado,
+      relevo: relevo ? { id: relevo.id, nombre: relevo.nombre, fecha: ahora, contado: relevo.contado, diferencia: estado === 'sin_firma_saliente' ? relevo.contado - esperado : relevo.contado - contadoSaliente, mismaPersona: relevo.id === t.dependienteId } : null,
+      estado, motivo: String(motivo || '').trim() || null, enviado: false
+    };
+    t.estado = 'cerrado'; t.fin = ahora; t.cierreId = cierre.id;
+    tx.objectStore('turnos').put(t);
+    let nuevo = null;
+    if (relevo) {
+      nuevo = { id: nuevoId(), dependienteId: relevo.id, dependiente: relevo.nombre, inicio: ahora, estado: 'abierto', fondo: relevo.contado, cierreAnteriorId: cierre.id };
+      tx.objectStore('turnos').put(nuevo);
+    }
+    tx.objectStore('cierres').put(cierre);
+    await fin;
+    return { cierre, turno: nuevo };
+  }
+
+  const cierrePendiente = async () => (await listar('cierres')).filter(c => c.estado === 'pendiente').sort((a, b) => a.fin - b.fin)[0] || null;
+
+  /* Quien llega recibe un turno que quedó “pendiente” (el último de la noche, por ejemplo). */
+  async function recibirPendiente({ cierreId, relevo, motivo, rechaza }) {
+    if (!relevo || !entero(relevo.contado)) throw new Error('Cuenta el efectivo de la caja.');
+    const db = await abrir();
+    const tx = db.transaction(['turnos', 'cierres'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const c = await pedir(tx.objectStore('cierres').get(cierreId));
+    if (!c || c.estado !== 'pendiente') { tx.abort(); throw new Error('Ese cierre ya fue recibido.'); }
+    if ((await pedir(tx.objectStore('turnos').getAll())).some(t => t.estado === 'abierto')) { tx.abort(); throw new Error('Ya hay un turno abierto.'); }
+    const dif = relevo.contado - c.contadoSaliente;
+    const disputa = !!rechaza || dif !== 0;
+    if (disputa && !String(motivo || '').trim()) { tx.abort(); throw new Error('Escribe el motivo.'); }
+    const ahora = Date.now();
+    c.relevo = { id: relevo.id, nombre: relevo.nombre, fecha: ahora, contado: relevo.contado, diferencia: dif, mismaPersona: relevo.id === c.saliente.id };
+    c.estado = disputa ? 'disputa' : 'ok';
+    c.motivo = String(motivo || '').trim() || null;
+    c.enviado = false;
+    const nuevo = { id: nuevoId(), dependienteId: relevo.id, dependiente: relevo.nombre, inicio: ahora, estado: 'abierto', fondo: relevo.contado, cierreAnteriorId: c.id };
+    tx.objectStore('cierres').put(c);
+    tx.objectStore('turnos').put(nuevo);
+    await fin;
+    return { cierre: c, turno: nuevo };
+  }
+
+  const cierresPorEnviar = async () => (await listar('cierres')).filter(c => !c.enviado).sort((a, b) => a.fin - b.fin);
+
+  async function marcarEnviados(ids) {
+    const db = await abrir();
+    const tx = db.transaction('cierres', 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    for (const id of ids) {
+      const c = await pedir(tx.objectStore('cierres').get(id));
+      // un cierre “pendiente” aún no está completo: sigue en la bandeja hasta que alguien lo reciba
+      if (c && c.estado !== 'pendiente') { c.enviado = true; tx.objectStore('cierres').put(c); }
+    }
+    await fin;
+  }
+
+  async function archivoCierres(establecimiento, versionCatalogo) {
+    const cs = (await cierresPorEnviar()).filter(c => c.estado !== 'pendiente');
+    return { app: 'cafeteria-cierres', formato: FORMATO_ARCHIVO, generado: Date.now(), establecimiento, versionCatalogo, cierres: cs };
+  }
+
   return {
     VERSION, FORMATO_ARCHIVO, ALMACENES,
     abrir, listar, leerConfig, guardarConfig,
     validarCatalogo, importarCatalogo,
-    turnoAbierto, abrirTurno, registrarVenta, ventasDelTurno
+    turnoAbierto, abrirTurno, registrarVenta, ventasDelTurno,
+    cerrarTurno, cierrePendiente, recibirPendiente, cierresPorEnviar, marcarEnviados, archivoCierres, sumaVentas
   };
 })();
