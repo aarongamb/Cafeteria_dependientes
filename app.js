@@ -1,3 +1,4 @@
+const APP_VERSION = 'v9';   // debe coincidir con el número de cafeteria-dep-vN en sw.js
 /* app.js — App de los dependientes: entrar, vender, ver stock y entradas, resumen del turno.
    No tiene costos, ni lotes, ni nada del administrador: solo catálogo, precios y envíos. */
 
@@ -744,6 +745,7 @@ function pintarBandeja() {
 }
 function vistaMas() {
   $('#vista').innerHTML = `<h2>Más</h2>
+    <div class="tarjeta"><b>App</b><div class="stock">Versión de la app: ${APP_VERSION}</div></div>
     <div class="tarjeta"><b>Catálogo</b><div class="stock">Versión ${estado.version} · ${estado.productos.length} productos · generado ${esc(estado.catalogoFecha ? fechaHora(estado.catalogoFecha) : '—')}</div></div>
     <div id="m-cierres"></div>
     ${bloqueImportar('Actualizar catálogo')}
@@ -885,7 +887,12 @@ function salir() {
 /* ---------- arranque ---------- */
 
 (async () => {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    const habia = !!navigator.serviceWorker.controller;   // si ya había una versión, un cambio de controlador significa “hay versión nueva”
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (habia) $('#nueva-version').hidden = false; });
+    navigator.serviceWorker.register('./sw.js').then(r => { r.update().catch(() => {}); }).catch(() => {});
+    $('#nueva-version button').onclick = () => location.reload();
+  }
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* no pasa nada */ }
   $('#btn-salir').onclick = salir;
   $('#btn-carrito').onclick = abrirCarrito;
